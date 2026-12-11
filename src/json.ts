@@ -148,8 +148,11 @@ export function isIdentifier(s: string): boolean {
  * differs, which plain text similarity cannot tell.
  */
 export function keyFacts(text: string): Set<string> {
-  const found = text.toLowerCase().match(/[a-z0-9]+(?:[-_./:][a-z0-9]+)+|\d+(?:[.,]\d+)?/g) ?? [];
-  return new Set(found.map((f) => f.replace(/\.(md|txt|json|ya?ml)$/, "").replace(/,/g, "")));
+  // "1,000,000" and "1000000" are the same number; "1,2" (a list) is not a thousands separator, so it is left alone.
+  const plain = text.toLowerCase().replace(/(?<![\d,.])\d{1,3}(?:,\d{3})+(?![\d,])/g, (n) => n.replace(/,/g, ""));
+  // Letters and digits of any script, so "café-api" and "naïve-mode" are kept whole.
+  const found = plain.match(/[\p{L}\p{N}]+(?:[-_./:][\p{L}\p{N}]+)+|\d+(?:\.\d+)?/gu) ?? [];
+  return new Set(found.map((f) => f.replace(/\.(md|txt|json|ya?ml)$/, "")));
 }
 
 /** Share of key facts the two sets have in common (1 when neither has any). */

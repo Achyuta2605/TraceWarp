@@ -1,7 +1,6 @@
 import { canonical, jsonChanges, keyFacts, overlap, type PathChange, textSimilarity } from "./json.js";
 import type { Judgement } from "./judge.js";
-import { cacheNeutralCostUsd } from "./pricing.js";
-import { type ReplayTier, type ToolStep, type Trace, taskText } from "./trace.js";
+import { type ReplayTier, type ToolStep, type Trace, taskText, traceCacheNeutralCostUsd } from "./trace.js";
 
 /**
  * Compares a recorded run (baseline) with its replay (candidate): which tools were called, with what arguments,
@@ -178,6 +177,32 @@ function inBaselineOrder(baseline: ToolStep[], candidate: ToolStep[]): ToolStep[
   return out;
 }
 
+/**
+ * The first place the two tool paths part, read off the alignment: a replay call with no recorded partner is an
+ * extra call, a recorded call with no replay partner is a missing one, and a pair whose inputs differ changed its
+ * arguments. Where both runs have an unpaired call at the same point, the replay called one tool instead of another.
+ * `step` is the index into the replay's calls, or the recording's for a missing call.
+ */
+function toolDivergence(a: ToolStep[], b: ToolStep[], pairs: Array<[number, number]>): Divergence | null {
+  let i = 0;
+  let j = 0;
+  for (const [pi, pj] of [...pairs, [a.length, b.length] as [number, number]]) {
+    const x = a[i];
+    const y = b[j];
+    if (i < pi && j < pj && x && y) return { step: j, kind: "tool", baseline: x.name, candidate: y.name };
+    if (j < pj && y) return { step: j, kind: "extra_call", candidate: y.name };
+    if (i < pi && x) return { step: i, kind: "missing_call", baseline: x.name };
+    const px = a[pi];
+    const py = b[pj];
+    if (px && py && key(px) !== key(py)) {
+      return { step: pj, kind: "arguments", baseline: canonical(px.input), candidate: canonical(py.input) };
+    }
+    i = pi + 1;
+    j = pj + 1;
+  }
+  return null;
+}
+
 export function diffTraces(baseline: Trace, candidate: Trace): TraceDiff {
   const a = baseline.steps;
   const b = inBaselineOrder(a, candidate.steps);
@@ -191,17 +216,7 @@ export function diffTraces(baseline: Trace, candidate: Trace): TraceDiff {
   }
   const sameSequence = a.length === b.length && a.every((s, i) => key(s) === key(b[i] as ToolStep));
 
-  let firstDivergence: Divergence | null = null;
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    const x = a[i];
-    const y = b[i];
-    if (x && y && x.name !== y.name) firstDivergence = { step: i, kind: "tool", baseline: x.name, candidate: y.name };
-    else if (x && y && key(x) !== key(y)) {
-      firstDivergence = { step: i, kind: "arguments", baseline: canonical(x.input), candidate: canonical(y.input) };
-    } else if (x && !y) firstDivergence = { step: i, kind: "missing_call", baseline: x.name };
-    else if (!x && y) firstDivergence = { step: i, kind: "extra_call", candidate: y.name };
-    if (firstDivergence) break;
-  }
+  let firstDivergence = toolDivergence(a, b, pairs);
 
   const answer = answerChanged(baseline.final.text, candidate.final.text);
   if (!firstDivergence && baseline.final.stopReason !== candidate.final.stopReason) {
@@ -250,8 +265,8 @@ export function diffTraces(baseline: Trace, candidate: Trace): TraceDiff {
       candidate: { input: candidate.usage.inputTokens, output: candidate.usage.outputTokens },
     },
     costUsd: {
-      baseline: cacheNeutralCostUsd(baseline.request.model, baseline.usage),
-      candidate: cacheNeutralCostUsd(candidate.request.model, candidate.usage),
+      baseline: traceCacheNeutralCostUsd(baseline),
+      candidate: traceCacheNeutralCostUsd(candidate),
     },
     billedCostUsd: { baseline: baseline.usage.costUsd, candidate: candidate.usage.costUsd },
     latencyMs: { baseline: baseline.usage.latencyMs, candidate: candidate.usage.latencyMs },
@@ -283,6 +298,11 @@ export interface RunSummary {
   changedTraces: number;
   /** Traces whose final answer changed in more than half of their replays: what --fail-on answer fails on. */
   answerChangedTraces: number;
+  /**
+   * Traces that were unreplayable in more than half of their replays: the replay could not be compared, so a check
+   * that only looks at changedTraces would pass without having tested them.
+   */
+  unreplayableTraces: number;
   /**
    * Traces whose repeated replays disagreed (some same, some changed). A change on one of them may be noise, so
    * look at how often it changed before calling it a regression. Empty when each trace was replayed once.
@@ -340,11 +360,14 @@ export function summarize(diffs: TraceDiff[]): RunSummary {
   };
 }
 
-function byTrace(diffs: TraceDiff[]): Pick<RunSummary, "traces" | "changedTraces" | "answerChangedTraces" | "flaky"> {
+function byTrace(
+  diffs: TraceDiff[],
+): Pick<RunSummary, "traces" | "changedTraces" | "answerChangedTraces" | "unreplayableTraces" | "flaky"> {
   const groups = new Map<string, TraceDiff[]>();
   for (const d of diffs) groups.set(d.baselineId, [...(groups.get(d.baselineId) ?? []), d]);
   let changedTraces = 0;
   let answerChangedTraces = 0;
+  let unreplayableTraces = 0;
   const flaky: RunSummary["flaky"] = [];
   for (const [baselineId, ds] of groups) {
     const changed = ds.filter((d) => d.verdict === "changed").length;
@@ -352,9 +375,10 @@ function byTrace(diffs: TraceDiff[]): Pick<RunSummary, "traces" | "changedTraces
     if (changed > ds.length / 2) changedTraces++;
     const answers = ds.filter((d) => d.verdict === "changed" && d.final.changed).length;
     if (answers > ds.length / 2) answerChangedTraces++;
+    if (ds.filter((d) => d.verdict === "unreplayable").length > ds.length / 2) unreplayableTraces++;
     if (changed && same) flaky.push({ baselineId, task: ds[0]?.task ?? "", same, changed });
   }
-  return { traces: groups.size, changedTraces, answerChangedTraces, flaky };
+  return { traces: groups.size, changedTraces, answerChangedTraces, unreplayableTraces, flaky };
 }
 
 function round(n: number): number {

@@ -115,26 +115,66 @@ export class ClaudeJudge {
   }
 }
 
-/** Pulls the JSON verdict out of the judge's reply, tolerating a code fence or a sentence around it. */
+/**
+ * Pulls the JSON verdict out of the judge's reply, tolerating a code fence, a sentence or stray braces around it:
+ * the last balanced JSON object with a valid verdict wins.
+ */
 export function parseJudgement(text: string): Omit<Judgement, "model"> {
-  const start = text.indexOf("{");
-  const end = text.lastIndexOf("}");
-  if (start === -1 || end <= start) throw new JudgeError(`judge reply has no JSON: ${text.slice(0, 200)}`);
-  let raw: unknown;
-  try {
-    raw = JSON.parse(text.slice(start, end + 1));
-  } catch (e) {
-    throw new JudgeError(`judge reply is not valid JSON: ${(e as Error).message}`);
+  const objects = jsonObjects(text);
+  if (!objects.length) throw new JudgeError(`judge reply has no JSON: ${text.slice(0, 200)}`);
+  let bad: unknown;
+  for (const raw of objects.reverse()) {
+    const r = raw as { verdict?: unknown; reason?: unknown; lost?: unknown };
+    if (r.verdict !== "same" && r.verdict !== "changed") {
+      bad ??= r.verdict;
+      continue;
+    }
+    return {
+      verdict: r.verdict,
+      reason: typeof r.reason === "string" ? r.reason : "",
+      lost: Array.isArray(r.lost) ? r.lost.map(String) : [],
+    };
   }
-  const r = raw as { verdict?: unknown; reason?: unknown; lost?: unknown };
-  if (r.verdict !== "same" && r.verdict !== "changed") {
-    throw new JudgeError(`judge verdict must be "same" or "changed", got ${JSON.stringify(r.verdict)}`);
+  throw new JudgeError(`judge verdict must be "same" or "changed", got ${JSON.stringify(bad)}`);
+}
+
+/** Every top-level `{...}` span in the text that parses as a JSON object, in order. Braces inside strings are skipped. */
+function jsonObjects(text: string): Record<string, unknown>[] {
+  const found: Record<string, unknown>[] = [];
+  let start = text.indexOf("{");
+  while (start !== -1) {
+    const end = balancedEnd(text, start);
+    let next = start + 1;
+    if (end !== -1) {
+      try {
+        const v = JSON.parse(text.slice(start, end + 1));
+        if (v && typeof v === "object" && !Array.isArray(v)) {
+          found.push(v);
+          next = end + 1;
+        }
+      } catch {
+        // Not JSON (prose in braces): try from the next brace, which may start a real object inside it.
+      }
+    }
+    start = text.indexOf("{", next);
   }
-  return {
-    verdict: r.verdict,
-    reason: typeof r.reason === "string" ? r.reason : "",
-    lost: Array.isArray(r.lost) ? r.lost.map(String) : [],
-  };
+  return found;
+}
+
+/** Index of the brace that closes the one at `start`, reading string literals as JSON does, or -1. */
+function balancedEnd(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  for (let i = start; i < text.length; i++) {
+    const c = text[i];
+    if (inString) {
+      if (c === "\\") i++;
+      else if (c === '"') inString = false;
+    } else if (c === '"') inString = true;
+    else if (c === "{") depth++;
+    else if (c === "}" && --depth === 0) return i;
+  }
+  return -1;
 }
 
 /**
