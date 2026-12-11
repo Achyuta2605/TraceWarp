@@ -38,6 +38,9 @@ interface CallRow {
   duration_ms: number | null;
 }
 
+/** How far apart in time a call and a gateway row matched by tool name alone may be. */
+const LOOSE_WINDOW_MS = 30_000;
+
 export interface EnrichResult {
   matched: number;
   /** Of those, calls matched by tool name and time alone, because the gateway's stored params were cut off. */
@@ -84,7 +87,14 @@ export function enrichFromOverwatch(traces: Trace[], dbPath: string = defaultOve
         let hit = nearest(free.filter((r) => canonical(argsOf(r.request_json)) === want));
         // AgentOverwatch cuts params over 32 KB ("…[truncated, N bytes total]"), so they no longer parse. Such a
         // call can only be matched by tool name and the nearest time.
-        const loose = hit ? undefined : nearest(free.filter((r) => argsOf(r.request_json) === undefined));
+        // Only rows close in time: by name alone, a far-off row may belong to another session.
+        const loose = hit
+          ? undefined
+          : nearest(
+              free.filter(
+                (r) => argsOf(r.request_json) === undefined && Math.abs(r.started_at - askedAt) <= LOOSE_WINDOW_MS,
+              ),
+            );
         hit ??= loose;
         if (!hit) {
           unmatched++;

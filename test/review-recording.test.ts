@@ -247,7 +247,7 @@ describe("tracewarp record (review fixes)", () => {
     expect(r.stdout.trim()).toBe("corp.example,127.0.0.1,localhost|corp.example,127.0.0.1,localhost");
   });
 
-  it("does not send the agent a second SIGINT on Ctrl+C (the terminal already signals the whole group)", async () => {
+  it("forwards Ctrl+C to the agent when tracewarp has no terminal (CI, scripts)", async () => {
     const { spawn } = await import("node:child_process");
     const script =
       "let n = 0; process.on('SIGINT', () => { n++; }); console.log('ready'); setTimeout(() => { console.log('sigints=' + n); process.exit(0); }, 600);";
@@ -270,10 +270,10 @@ describe("tracewarp record (review fixes)", () => {
     let out = "";
     child.stdout.on("data", (d) => {
       out += d;
-      // Like a terminal Ctrl+C: SIGINT to every process in the foreground group.
+      // No TTY: only tracewarp gets the signal, as when a script or CI runner stops it.
       if (out.includes("ready") && !out.includes("sent")) {
         out += "sent";
-        process.kill(-(child.pid as number), "SIGINT");
+        child.kill("SIGINT");
       }
     });
     const status = await new Promise<number | null>((r) => child.on("close", (code) => r(code)));
@@ -305,6 +305,33 @@ describe("AgentOverwatch import (review fixes)", () => {
       const r = enrichFromOverwatch([trace], dbPath);
       expect(r).toMatchObject({ matched: 1, unmatched: 0, approximate: 1 });
       expect(trace.steps[0]).toMatchObject({ server: "docs-api", mcpLatencyMs: 7, mcpMatch: "approximate" });
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("does not match a truncated call by name when it is far off in time (another session)", () => {
+    const tmp = tempDir();
+    try {
+      const dbPath = join(tmp.dir, "ao.db");
+      const db = new Database(dbPath);
+      db.exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, server_name TEXT NOT NULL, started_at INTEGER NOT NULL);
+        CREATE TABLE calls (id INTEGER PRIMARY KEY, session_id TEXT, method TEXT, tool_name TEXT, request_json TEXT, status TEXT, started_at INTEGER, duration_ms REAL);`);
+      db.prepare("INSERT INTO sessions VALUES ('s1', 'docs-api', 0)").run();
+      const big = "x".repeat(40_000);
+      const stored = `${JSON.stringify({ name: "search", arguments: { query: big } }).slice(0, 32_768)}…[truncated, 40050 bytes total]`;
+      db.prepare(
+        "INSERT INTO calls (session_id, method, tool_name, request_json, status, started_at, duration_ms) VALUES ('s1', 'tools/call', 'search', ?, 'ok', 1100 + 120_000, 7)",
+      ).run(stored);
+      db.close();
+      const trace = recordedTrace({
+        task: "Search",
+        turns: [[toolUse("search", { query: big })], [text("Done.")]],
+        tools: () => "found",
+      });
+      const r = enrichFromOverwatch([trace], dbPath);
+      expect(r).toMatchObject({ matched: 0, unmatched: 1, approximate: 0 });
+      expect(trace.steps[0]?.server).toBeUndefined();
     } finally {
       tmp.cleanup();
     }

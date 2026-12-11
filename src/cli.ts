@@ -8,7 +8,7 @@ import spawn from "cross-spawn";
 import { CLI_NAME, CONFIG_FILE_NAME, DEFAULT_UPSTREAM, PRODUCT_NAME, UPSTREAM_ENV_VAR } from "./brand.js";
 import { startRecordingProxy } from "./capture.js";
 import { ConfigError, denyTool, loadConfig } from "./config.js";
-import { diffTraces, summarize, type TraceDiff } from "./diff.js";
+import { diffTraces, failingTraces, summarize, type TraceDiff } from "./diff.js";
 import type { Changes } from "./engine.js";
 import { formatDiff, formatSummary, formatTrace, formatTraceList } from "./format.js";
 import { ClaudeJudge } from "./judge.js";
@@ -146,8 +146,11 @@ Examples:
         env: { ...process.env, ANTHROPIC_BASE_URL: proxy.url, ...noProxyFor(process.env) },
       });
       // Ctrl+C in a terminal already reaches the agent (it is in the same process group). Forwarding it again would
-      // be a second Ctrl+C, which Node and Python agents treat as "quit now". So only stay alive until it exits.
-      process.on("SIGINT", () => {});
+      // be a second Ctrl+C, which Node and Python agents treat as "quit now", so in a terminal only stay alive until
+      // it exits. Without a terminal (CI cancelling a job, `kill -INT`), the signal came to TraceWarp alone: pass it on.
+      process.on("SIGINT", () => {
+        if (!process.stdin.isTTY) child.kill("SIGINT");
+      });
       for (const sig of ["SIGTERM", "SIGHUP"] as const) process.on(sig, () => child.kill(sig));
       child.on("error", (e) => {
         process.stderr.write(`[${CLI_NAME}] could not start ${command}: ${e.message}\n`);
@@ -221,15 +224,6 @@ function parseParam(value: string, all: Record<string, unknown>): Record<string,
 function readFileArg(path: string, what: string): string {
   if (!existsSync(path)) fail(`${what} file not found: ${path}`);
   return readFileSync(path, "utf8");
-}
-
-/** Traces unreplayable in more than half of their replays (the rule changedTraces uses for a change). */
-function unreplayableTraces(diffs: TraceDiff[]): string[] {
-  const runs = new Map<string, TraceDiff[]>();
-  for (const d of diffs) runs.set(d.baselineId, [...(runs.get(d.baselineId) ?? []), d]);
-  return [...runs]
-    .filter(([, ds]) => ds.filter((d) => d.verdict === "unreplayable").length > ds.length / 2)
-    .map(([id]) => id);
 }
 
 function hasTools(t: Trace): boolean {
@@ -452,16 +446,16 @@ more than half of its replays); 2 a replay failed with an error, or every judge 
       else if (o.failOnChange) {
         // A trace that could not be replayed in most of its runs is not "the same": a model switch that calls tools
         // the recording never saw must fail CI, not pass it with nothing compared.
-        const unreplayable = unreplayableTraces(result.diffs);
+        const failing = failingTraces(result.diffs, o.failOn === "answer" ? "answer" : "any");
+        const unreplayable = failing.filter((id) =>
+          result.diffs.some((d) => d.baselineId === id && d.verdict === "unreplayable"),
+        );
         if (unreplayable.length) {
           process.stderr.write(
-            `[${CLI_NAME}] ${unreplayable.length} trace${unreplayable.length === 1 ? "" : "s"} could not be replayed: ${unreplayable.join(", ")}\n`,
+            `[${CLI_NAME}] ${unreplayable.length} failing trace${unreplayable.length === 1 ? "" : "s"} could not be replayed in some runs: ${unreplayable.join(", ")}\n`,
           );
         }
-        if (
-          unreplayable.length ||
-          (o.failOn === "answer" ? result.summary.answerChangedTraces : result.summary.changedTraces)
-        ) {
+        if (failing.length) {
           process.exitCode = 1;
         }
       }

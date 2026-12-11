@@ -85,7 +85,9 @@ const client = new Anthropic({ fetch: recordingFetch(recorder) });
 | Any request setting | `--param max_tokens=8000`, `--param 'output_config={"effort":"high"}'` |
 
 A `--param` value replaces the recorded setting whole (`--param 'thinking={"type":"disabled"}'` keeps none of the
-recorded `thinking` fields), and `null` removes it (`--param output_config=null`).
+recorded `thinking` fields), and `null` removes it (`--param output_config=null`). So `--param
+'output_config={"effort":"low"}'` also drops a recorded `output_config.format`; the replay warns when a value
+replaces recorded keys like that, so write them into the value to keep them.
 
 When you move to a model that rejects settings the old one took (sampling settings on Claude Opus 5.5, disabled
 thinking, forced `tool_choice`, or adaptive thinking and `effort` on an older model such as Claude Haiku 4.5),
@@ -229,8 +231,8 @@ tracewarp replay --label cc --agents-only --claude-code-tools --deny-tool Bash -
 - `--claude-code-tools [folder]` runs Read, Grep, Glob and LS for real, read-only, inside the folder the session
   worked in. A new model reads files the recording never opened, so without this most replays stop as
   unreplayable. These are TraceWarp's own implementations of the tools, close to Claude Code's output but not
-  byte-identical. Grep and Glob skip hidden files unless the path or pattern names one (as ripgrep does), the
-  trace store folder is never shown, a binary file is refused, and a result is cut at 256 KB.
+  byte-identical. Grep and Glob search hidden files, as Claude Code's Grep does, but the trace store folder is
+  never shown, a binary file is refused, and a result is cut at 256 KB.
 - `--deny-tool Bash` answers any Bash call with a permission error, which is what a session recorded with
   `--allowedTools` would have got. TraceWarp never runs Bash.
 - Tools that Claude Code loads on demand (MCP tools found with ToolSearch) are recorded and offered again when

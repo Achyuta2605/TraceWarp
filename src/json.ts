@@ -120,6 +120,10 @@ export function inputSimilarity(a: unknown, b: unknown): number {
   let oneSided = 0;
   for (const path of paths) {
     if (!x.has(path) || !y.has(path)) {
+      // Only an optional number or flag (Read's `limit`, Grep's `-n`) is a small difference. An extra list item
+      // (one more id) or an extra string setting (Grep's output_mode) asks for something else.
+      const v = x.has(path) ? x.get(path) : y.get(path);
+      if (/\[\d+\]/.test(path) || (typeof v !== "number" && typeof v !== "boolean")) return 0;
       oneSided++;
       continue;
     }
@@ -173,7 +177,8 @@ function splitProse(s: string): { ids: string[]; words: string[] } {
     // Sentence punctuation and quotes around a word are not part of it ("runbook." is the word "runbook").
     const t = raw.replace(/^["'`([{<]+|["'`)\]}>,;:!?.]+$/g, "");
     if (!t) continue;
-    if (/\d/.test(t) || /[/\\.\-_:]/.test(t)) ids.push(t);
+    // The same rule as isIdentifier, so "open-source" and "e.g." stay ordinary words.
+    if (isIdentifier(t)) ids.push(t);
     else words.push(t);
   }
   return { ids, words };

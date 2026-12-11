@@ -40,8 +40,9 @@ function describeRunChanges(c: Changes): Record<string, unknown> {
 export function fatalReason(status: number | undefined, error = ""): string | undefined {
   if (status === 401 || status === 403) return `the API refused the request (${status}): ${error}`.trim();
   const modelError =
-    status === 404 ||
-    (status === 400 && /model/i.test(error) && /invalid|unknown|not found|does not exist/i.test(error));
+    (status === 404 || status === 400) &&
+    /model/i.test(error) &&
+    /invalid|unknown|not found|does not exist|not_found/i.test(error);
   if (modelError) return `the API does not know the model, or the address (${status}); check --model: ${error}`.trim();
   return undefined;
 }

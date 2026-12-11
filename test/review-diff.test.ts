@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { diffTraces, summarize, type TraceDiff } from "../src/diff.js";
+import { diffTraces, failingTraces, summarize, type TraceDiff } from "../src/diff.js";
 import { describeDivergence } from "../src/format.js";
 import { keyFacts } from "../src/json.js";
 import { parseJudgement } from "../src/judge.js";
@@ -192,6 +192,20 @@ describe("batch summary", () => {
     const s = summarize(diffs);
     expect(s.unreplayableTraces).toBe(1);
     expect(s.changedTraces).toBe(0);
+  });
+});
+
+describe("--fail-on-change", () => {
+  it("fails a trace whose replays were changed or unreplayable, not only one or the other", () => {
+    const base = recordedTrace({ task: "t", turns: [[text("The answer is 42.")]], tools: () => "", id: "tw_a" });
+    const changed = recordedTrace({ task: "t", turns: [[text("The answer is 17.")]], tools: () => "", id: "tw_c" });
+    const unrep = { ...base, id: "tw_u", status: "unreplayable" as const };
+    const mixed = [diffTraces(base, changed), diffTraces(base, unrep)];
+    expect(mixed[0]?.verdict).toBe("changed");
+    expect(failingTraces(mixed, "any")).toEqual(["tw_a"]);
+    expect(failingTraces(mixed, "answer")).toEqual(["tw_a"]);
+    expect(failingTraces([diffTraces(base, base), diffTraces(base, unrep)], "any")).toEqual([]);
+    expect(failingTraces([diffTraces(base, base)], "answer")).toEqual([]);
   });
 });
 

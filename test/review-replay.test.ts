@@ -66,6 +66,32 @@ describe("fuzzy matching (1, 2)", () => {
   });
 });
 
+describe("fuzzy matching (final review)", () => {
+  it("does not match an array that gained or lost an id, or a call with an extra string option", () => {
+    expect(inputSimilarity({ ids: [1001, 1002] }, { ids: [1001, 1002, 1003] })).toBe(0);
+    expect(inputSimilarity({ pattern: "TODO" }, { pattern: "TODO", output_mode: "content" })).toBe(0);
+    // A one-sided number or boolean (a page size, a flag) is still a light penalty.
+    expect(inputSimilarity({ file_path: "/a.ts" }, { file_path: "/a.ts", limit: 100 })).toBeGreaterThanOrEqual(0.85);
+    expect(inputSimilarity({ q: "x" }, { q: "x", verbose: true })).toBeGreaterThanOrEqual(0.85);
+  });
+
+  it("treats a hyphenated word as a word, not an identifier", () => {
+    expect(inputSimilarity({ q: "best open-source agents" }, { q: "best open source agents" })).toBeGreaterThan(0);
+  });
+});
+
+describe("fatal errors (final review)", () => {
+  it("stops the batch only on auth errors and on errors about the model", async () => {
+    const { fatalReason } = await import("../src/run.js");
+    expect(fatalReason(401, "invalid x-api-key")).toBeDefined();
+    expect(fatalReason(404, "model: claude-hiaku not found")).toBeDefined();
+    expect(fatalReason(400, "model: invalid model name")).toBeDefined();
+    expect(fatalReason(404, "Not Found")).toBeUndefined();
+    expect(fatalReason(400, "messages.3: tool_use ids must be unique")).toBeUndefined();
+    expect(fatalReason(500, "model overloaded")).toBeUndefined();
+  });
+});
+
 describe("request changes (3, 7)", () => {
   const rec = {
     model: "claude-opus-5-5",
@@ -79,6 +105,17 @@ describe("request changes (3, 7)", () => {
     const { body } = candidateRequest(rec, { params: { thinking: { type: "disabled" }, output_config: null } });
     expect(body.thinking).toEqual({ type: "disabled" });
     expect("output_config" in body).toBe(false);
+  });
+
+  it("warns when an object --param drops recorded keys", () => {
+    const { body, warnings } = candidateRequest(rec, { params: { output_config: { effort: "low" } } });
+    expect(body.output_config).toEqual({ effort: "low" });
+    expect(warnings.join("\n")).toMatch(
+      /--param output_config replaces the recorded output_config, which also had format/,
+    );
+    expect(
+      candidateRequest(rec, { params: { output_config: { effort: "low", format: { type: "json_schema" } } } }).warnings,
+    ).toEqual([]);
   });
 
   it("moving to Claude Haiku 4.5 drops adaptive thinking and effort", () => {
@@ -124,23 +161,23 @@ describe("built-in tools (4, 5, 6, 13)", () => {
     mkdirSync(join(root, ".github"), { recursive: true });
     mkdirSync(join(root, "src"), { recursive: true });
     writeFileSync(join(root, "store", "traces", "tw_1.json"), '{"answer": "RECORDED-SECRET"}\n');
-    writeFileSync(join(root, ".env"), "TOKEN=RECORDED-SECRET\n");
-    writeFileSync(join(root, ".github", "ci.yml"), "run: RECORDED-SECRET\n");
+    writeFileSync(join(root, ".env"), "TOKEN=HIDDEN-VALUE\n");
+    writeFileSync(join(root, ".github", "ci.yml"), "run: HIDDEN-VALUE\n");
     writeFileSync(join(root, "src", "a.ts"), "export const x = 1;\n");
   });
 
-  it("never shows the trace store, and skips hidden files unless asked for", async () => {
+  it("never shows the trace store, but searches hidden files like Claude Code's Grep (--hidden)", async () => {
     const t = new ClaudeCodeTools(root, undefined, { exclude: [join(root, "store")] });
-    const grep = await t.call("Grep", { pattern: "RECORDED-SECRET" });
-    expect(grep.content).toBe("No files found");
-    const glob = await t.call("Glob", { pattern: "**/*" });
-    expect(glob.content).toBe("src/a.ts");
+    expect((await t.call("Grep", { pattern: "RECORDED-SECRET" })).content).toBe("No files found");
     expect((await t.call("Read", { file_path: "store/traces/tw_1.json" })).isError).toBe(true);
     expect((await t.call("Glob", { pattern: "store/**" })).content).toBe("No files found");
-    // A dot path named on purpose is searched, as ripgrep does.
-    expect((await t.call("Grep", { pattern: "RECORDED", path: ".github" })).content).toContain(".github/ci.yml");
+    const hidden = (await t.call("Grep", { pattern: "HIDDEN-VALUE" })).content;
+    expect(hidden).toContain(".env");
+    expect(hidden).toContain(".github/ci.yml");
+    const glob = (await t.call("Glob", { pattern: "**/*" })).content;
+    expect(glob).toContain("src/a.ts");
+    expect(glob).not.toContain("store/");
     expect((await t.call("Glob", { pattern: ".github/*.yml" })).content).toBe(".github/ci.yml");
-    expect((await t.call("Grep", { pattern: "TOKEN", glob: ".env" })).content).toContain(".env");
   });
 
   it("a replay excludes its own store folder from the built-ins", async () => {

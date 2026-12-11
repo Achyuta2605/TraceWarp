@@ -65,9 +65,12 @@ export class ClaudeCodeTools {
     return this.exclude.some((d) => within(d, p));
   }
 
-  /** What a walk skips: tool folders, the excluded folders, and hidden files unless the call named a dot path. */
-  private skip(hidden: boolean): (full: string, name: string) => boolean {
-    return (full, name) => SKIP_DIRS.has(name) || this.excluded(full) || (!hidden && name.startsWith("."));
+  /**
+   * What a walk skips: tool folders and the excluded folders (the trace store). Hidden files are searched, as
+   * Claude Code's Grep runs ripgrep with --hidden.
+   */
+  private skip(): (full: string, name: string) => boolean {
+    return (full, name) => SKIP_DIRS.has(name) || this.excluded(full);
   }
 
   handles(name: string): boolean {
@@ -161,8 +164,7 @@ export class ClaudeCodeTools {
     if (isAbsolute(pattern) || pattern.split(/[\\/]/).includes("..")) throw new OutsideRoot(pattern);
     const base = this.path(a.path);
     const globs = expandBraces(pattern);
-    const hidden = namesDotPath(pattern) || namesDotPath(relative(this.root, base));
-    const hits = walk(this.root, base, this.skip(hidden))
+    const hits = walk(this.root, base, this.skip())
       .filter((f) => globs.some((g) => matchGlob(g, relative(base, f), true)))
       .map((p) => ({ p, mtime: statSync(p).mtimeMs }))
       .sort((x, y) => y.mtime - x.mtime || (x.p < y.p ? -1 : x.p > y.p ? 1 : 0));
@@ -193,9 +195,7 @@ export class ClaudeCodeTools {
     const target = this.path(a.path);
     const files: { rel: string; text: string }[] = [];
     let bytes = 0;
-    // Like ripgrep (which Claude Code's Grep runs), hidden files are searched only when the path or glob names one.
-    const hidden = namesDotPath(relative(this.root, target)) || namesDotPath(a.glob);
-    for (const f of isFile(target) ? [target] : walk(this.root, target, this.skip(hidden))) {
+    for (const f of isFile(target) ? [target] : walk(this.root, target, this.skip())) {
       if (!matchesFilter(f, a)) continue;
       const text = readText(f);
       if (text === null) continue;
@@ -334,11 +334,6 @@ function isFile(p: string): boolean {
   } catch {
     return false;
   }
-}
-
-/** True when a path or pattern has a hidden folder or file in it, such as ".github/**" or ".env". */
-function namesDotPath(p: unknown): boolean {
-  return typeof p === "string" && p.split(/[\\/]/).some((seg) => seg.startsWith(".") && seg !== "." && seg !== "..");
 }
 
 function walk(root: string, dir: string, skip: (full: string, name: string) => boolean): string[] {

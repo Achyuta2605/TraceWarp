@@ -360,6 +360,19 @@ export function summarize(diffs: TraceDiff[]): RunSummary {
   };
 }
 
+/**
+ * The traces `--fail-on-change` fails on: those where most replays were not "the same". A replay counts against a
+ * trace when it changed (with failOn "answer", only when its final answer changed) or could not be replayed, so a
+ * trace with one changed and one unreplayable replay fails rather than slipping between the two counts.
+ */
+export function failingTraces(diffs: TraceDiff[], failOn: "any" | "answer"): string[] {
+  const groups = new Map<string, TraceDiff[]>();
+  for (const d of diffs) groups.set(d.baselineId, [...(groups.get(d.baselineId) ?? []), d]);
+  const bad = (d: TraceDiff) =>
+    d.verdict === "unreplayable" || (d.verdict === "changed" && (failOn === "any" || d.final.changed));
+  return [...groups].filter(([, ds]) => ds.filter(bad).length > ds.length / 2).map(([id]) => id);
+}
+
 function byTrace(
   diffs: TraceDiff[],
 ): Pick<RunSummary, "traces" | "changedTraces" | "answerChangedTraces" | "unreplayableTraces" | "flaky"> {

@@ -72,6 +72,13 @@ export function candidateRequest(
   const warnings: string[] = [];
   const { messages: _messages, ...rest } = structuredClone(recorded);
   const body: Record<string, unknown> = mergeParams(rest, changes.params ?? {});
+  for (const [k, v] of Object.entries(changes.params ?? {})) {
+    const was = rest[k];
+    if (isPlainObject(v) && isPlainObject(was)) {
+      const lost = Object.keys(was).filter((key) => !(key in v));
+      if (lost.length) warnings.push(`--param ${k} replaces the recorded ${k}, which also had ${lost.join(", ")}`);
+    }
+  }
   if (changes.model) body.model = changes.model;
   if (changes.system !== undefined) body.system = changes.system;
   if (Array.isArray(body.tools)) {

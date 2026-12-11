@@ -9,7 +9,11 @@ import { PRESETS } from "./presets.js";
  */
 /** How long one live call may take. The SDK's own default is 60 s, per call, and a replay may make many. */
 const CALL_TIMEOUT_MS = 30_000;
-/** Failed or timed-out calls in a row after which a server is given up on for the rest of the replay. */
+/**
+ * Failed or timed-out calls in a row after which a server is given up on. One LiveTools serves a whole replay batch,
+ * so this lasts for the rest of the batch: a server that hung twice is down, and waiting on it in every later
+ * trace would cost the timeout each time.
+ */
 const MAX_FAILURES = 2;
 
 export class LiveTools {
