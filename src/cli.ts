@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { constants } from "node:os";
 import { join, resolve } from "node:path";
 import { Command, InvalidArgumentError } from "commander";
 import spawn from "cross-spawn";
@@ -142,16 +143,29 @@ Examples:
       }
       const child = spawn(command, args, {
         stdio: "inherit",
-        env: { ...process.env, ANTHROPIC_BASE_URL: proxy.url },
+        env: { ...process.env, ANTHROPIC_BASE_URL: proxy.url, ...noProxyFor(process.env) },
       });
-      for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => child.kill(sig));
+      // Ctrl+C in a terminal already reaches the agent (it is in the same process group). Forwarding it again would
+      // be a second Ctrl+C, which Node and Python agents treat as "quit now". So only stay alive until it exits.
+      process.on("SIGINT", () => {});
+      for (const sig of ["SIGTERM", "SIGHUP"] as const) process.on(sig, () => child.kill(sig));
       child.on("error", (e) => {
         process.stderr.write(`[${CLI_NAME}] could not start ${command}: ${e.message}\n`);
         void stop(127);
       });
-      child.on("exit", (code, signal) => void stop(code ?? (signal ? 1 : 0)));
+      // Like a shell: an agent killed by a signal exits with 128 + the signal number (130 for SIGINT).
+      child.on("exit", (code, signal) => void stop(code ?? (signal ? 128 + (constants.signals[signal] ?? 0) : 0)));
     },
   );
+
+/**
+ * NO_PROXY values that keep the agent's calls to the local proxy off any HTTP_PROXY it inherited (a corporate
+ * proxy cannot reach 127.0.0.1 on this machine). Values already set are kept.
+ */
+function noProxyFor(env: NodeJS.ProcessEnv): Record<string, string> {
+  const add = (v: string | undefined) => (v ? `${v},127.0.0.1,localhost` : "127.0.0.1,localhost");
+  return { NO_PROXY: add(env.NO_PROXY ?? env.no_proxy), no_proxy: add(env.no_proxy ?? env.NO_PROXY) };
+}
 
 program
   .command("list")

@@ -50,6 +50,8 @@ export interface ToolStep {
   /** MCP server that handled the call, when known (from an AgentOverwatch log). */
   server?: string;
   mcpLatencyMs?: number;
+  /** "approximate" when the AgentOverwatch call was matched by tool name and time only (its params were cut off). */
+  mcpMatch?: "approximate";
   /** How a replay answered this call. Only set on replayed traces. */
   replay?: ReplayInfo;
 }

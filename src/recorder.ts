@@ -41,6 +41,8 @@ interface OpenTrace {
   /** The conversation as the next call should resend it: last request messages plus the reply. */
   expected: MessageParam[];
   pendingToolIds: Set<string>;
+  /** Stop reason of the last reply. After pause_turn the client resends the paused reply as the last message. */
+  lastStop: string | null;
 }
 
 export interface RecorderOptions {
@@ -96,17 +98,24 @@ export class Recorder {
         exchanges: [],
         expected: [],
         pendingToolIds: new Set(),
+        lastStop: null,
       };
       this.open.push(t);
       appended = [];
       if (this.open.length > (this.opts.maxOpen ?? 200)) this.finish(this.open[0] as OpenTrace, "incomplete");
     }
-    if (match) noteLaterTools(t, call.body);
+    if (match) {
+      noteLaterTools(t, call.body);
+      mergeHeaders(t.headers, call.headers ?? {});
+    }
     t.exchanges.push({ startedAt: call.startedAt, latencyMs: call.latencyMs, appended, response: call.response });
     t.expected = [...messages, { role: "assistant", content: call.response.content as MessageParam["content"] }];
     t.tools = toolNames(call.body);
     t.pendingToolIds = new Set(call.response.content.filter((b) => b.type === "tool_use").map((b) => b.id));
-    if (!CONTINUE_REASONS.has(call.response.stop_reason ?? "")) this.finish(t, "complete");
+    t.lastStop = call.response.stop_reason ?? null;
+    // No stop reason means the reply never finished (the stream ended before message_delta), so the task did not.
+    if (t.lastStop === null) this.finish(t, "incomplete");
+    else if (!CONTINUE_REASONS.has(t.lastStop)) this.finish(t, "complete");
   }
 
   /** Writes every open trace as incomplete. Call when the agent has exited. */
@@ -122,14 +131,22 @@ export class Recorder {
       }
     }
     // Tool-use ids are unique, so a call that answers them is the same task even if the client rewrote history.
+    // But a side call (a summariser on another model, say) can carry the same tool results: it only joins when it
+    // is the same agent, or keeps the trace's tools and extends its history (a model switch mid-task). Otherwise it
+    // starts its own trace and leaves the ids pending for the real next call.
     for (let i = this.open.length - 1; i >= 0; i--) {
       const t = this.open[i] as OpenTrace;
-      if ([...t.pendingToolIds].some((id) => answered.has(id))) return t;
+      if (![...t.pendingToolIds].some((id) => answered.has(id))) continue;
+      if (t.fingerprint === fingerprint) return t;
+      const keepsTools = [...t.tools].every((n) => tools.has(n));
+      if (keepsTools && messages.length > t.expected.length && isPrefix(t.expected, messages)) return t;
     }
     let best: OpenTrace | undefined;
     for (const t of this.open) {
       if (t.fingerprint !== fingerprint || [...t.tools].some((n) => !tools.has(n))) continue;
-      if (messages.length > t.expected.length && isPrefix(t.expected, messages)) {
+      // After pause_turn the continuation resends the paused reply as its last message, adding nothing after it.
+      const minLength = t.lastStop === "pause_turn" ? t.expected.length : t.expected.length + 1;
+      if (messages.length >= minLength && isPrefix(t.expected, messages)) {
         if (!best || t.expected.length > best.expected.length) best = t;
       }
     }
@@ -171,7 +188,6 @@ function toolNames(body: Record<string, unknown>): Set<string> {
   return new Set(Array.isArray(body.tools) ? (body.tools as { name?: unknown }[]).map((t) => String(t.name)) : []);
 }
 
-/** Never write credentials into a trace: MCP connector tokens are replaced, keeping the field so it shows. */
 /**
  * The folder a Claude Code or Agent SDK session worked in, which its prompt names. It can differ from the folder
  * `tracewarp record` ran in (an Agent SDK agent sets its own cwd).
@@ -212,14 +228,35 @@ function noteLaterTools(t: OpenTrace, body: Record<string, unknown>): void {
   }
 }
 
+/** Never write credentials into a trace: MCP connector tokens are replaced, keeping the field so it shows. */
 function redact(body: Record<string, unknown>): Record<string, unknown> {
-  if (!Array.isArray(body.mcp_servers)) return body;
-  return {
-    ...body,
-    mcp_servers: (body.mcp_servers as Record<string, unknown>[]).map((s) =>
+  const out = { ...body };
+  if (Array.isArray(body.mcp_servers)) {
+    out.mcp_servers = (body.mcp_servers as Record<string, unknown>[]).map((s) =>
       s && typeof s === "object" && "authorization_token" in s ? { ...s, authorization_token: "[redacted]" } : s,
-    ),
-  };
+    );
+  }
+  // Claude Code puts device and account ids in metadata.user_id. Traces are meant to be committed, so drop it.
+  const meta = body.metadata;
+  if (meta && typeof meta === "object" && !Array.isArray(meta) && "user_id" in meta) {
+    const { user_id: _id, ...rest } = meta as Record<string, unknown>;
+    if (Object.keys(rest).length) out.metadata = rest;
+    else delete out.metadata;
+  }
+  return out;
+}
+
+/**
+ * Adds a later call's headers to the trace's. A client can turn on a beta mid-task (when it loads a tool that
+ * needs one), and a replay must send it too, so anthropic-beta values are combined; other headers keep their first value.
+ */
+function mergeHeaders(into: Record<string, string>, from: Record<string, string>): void {
+  for (const [k, v] of Object.entries(from)) {
+    if (k === "anthropic-beta" && into[k]) {
+      const values = new Set([...into[k].split(","), ...v.split(",")].map((x) => x.trim()).filter(Boolean));
+      into[k] = [...values].join(",");
+    } else if (!(k in into)) into[k] = v;
+  }
 }
 
 /** Messages after the last assistant turn, or after `known` messages when there is none. */

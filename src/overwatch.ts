@@ -40,6 +40,8 @@ interface CallRow {
 
 export interface EnrichResult {
   matched: number;
+  /** Of those, calls matched by tool name and time alone, because the gateway's stored params were cut off. */
+  approximate: number;
   /** Tool calls in these traces that had no server yet. */
   unmatched: number;
   /** Traces that gained at least one match. */
@@ -61,6 +63,7 @@ export function enrichFromOverwatch(traces: Trace[], dbPath: string = defaultOve
     );
     const taken = new Set<string>();
     let matched = 0;
+    let approximate = 0;
     let unmatched = 0;
     const changed: Trace[] = [];
     for (const trace of traces) {
@@ -73,19 +76,26 @@ export function enrichFromOverwatch(traces: Trace[], dbPath: string = defaultOve
         const askedAt = trace.exchanges[step.turn]?.startedAt ?? start;
         const want = canonical(step.input ?? {});
         const short = mcpToolName(step.name);
-        const hit = rows
-          .filter((r) => {
-            const id = `${r.server_name}|${r.started_at}|${r.request_json}`;
-            if (taken.has(id) || r.tool_name !== short) return false;
-            return canonical(argsOf(r.request_json)) === want;
-          })
-          .sort((x, y) => Math.abs(x.started_at - askedAt) - Math.abs(y.started_at - askedAt))[0];
+        const nearest = (r: CallRow[]) =>
+          r.sort((x, y) => Math.abs(x.started_at - askedAt) - Math.abs(y.started_at - askedAt))[0];
+        const free = rows.filter(
+          (r) => !taken.has(`${r.server_name}|${r.started_at}|${r.request_json}`) && r.tool_name === short,
+        );
+        let hit = nearest(free.filter((r) => canonical(argsOf(r.request_json)) === want));
+        // AgentOverwatch cuts params over 32 KB ("…[truncated, N bytes total]"), so they no longer parse. Such a
+        // call can only be matched by tool name and the nearest time.
+        const loose = hit ? undefined : nearest(free.filter((r) => argsOf(r.request_json) === undefined));
+        hit ??= loose;
         if (!hit) {
           unmatched++;
           continue;
         }
         taken.add(`${hit.server_name}|${hit.started_at}|${hit.request_json}`);
         step.server = hit.server_name;
+        if (loose) {
+          step.mcpMatch = "approximate";
+          approximate++;
+        }
         if (hit.duration_ms !== null) step.mcpLatencyMs = hit.duration_ms;
         if (hit.status === "blocked") step.isError = true;
         matched++;
@@ -93,7 +103,7 @@ export function enrichFromOverwatch(traces: Trace[], dbPath: string = defaultOve
       }
       if (any) changed.push(trace);
     }
-    return { matched, unmatched, changed };
+    return { matched, approximate, unmatched, changed };
   } finally {
     db.close();
   }
