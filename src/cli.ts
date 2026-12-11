@@ -223,6 +223,15 @@ function readFileArg(path: string, what: string): string {
   return readFileSync(path, "utf8");
 }
 
+/** Traces unreplayable in more than half of their replays (the rule changedTraces uses for a change). */
+function unreplayableTraces(diffs: TraceDiff[]): string[] {
+  const runs = new Map<string, TraceDiff[]>();
+  for (const d of diffs) runs.set(d.baselineId, [...(runs.get(d.baselineId) ?? []), d]);
+  return [...runs]
+    .filter(([, ds]) => ds.filter((d) => d.verdict === "unreplayable").length > ds.length / 2)
+    .map(([id]) => id);
+}
+
 function hasTools(t: Trace): boolean {
   return Array.isArray(t.request.tools) && t.request.tools.length > 0;
 }
@@ -248,7 +257,12 @@ program
     collect,
     [] as string[],
   )
-  .option("--param <key=json>", "override a request setting, e.g. max_tokens=8000 (repeatable)", parseParam, {})
+  .option(
+    "--param <key=json>",
+    "set a request setting, replacing the recorded one; null removes it, e.g. max_tokens=8000 (repeatable)",
+    parseParam,
+    {},
+  )
   .option("-c, --config <path>", `replay settings (default: ./${CONFIG_FILE_NAME})`)
   .option("-j, --concurrency <n>", "replays to run at once", positiveInt, 2)
   .option("-r, --repeat <n>", "replay each trace n times, to tell real changes from run-to-run noise", positiveInt, 1)
@@ -279,8 +293,8 @@ program
   .addHelpText(
     "after",
     `
-Exit codes: 0 done; 1 a trace changed (only with --fail-on-change; with --repeat, in more than half of its
-replays); 2 a replay failed with an error, or every judge call failed; 3 bad input or setup.`,
+Exit codes: 0 done; 1 a trace changed or could not be replayed (only with --fail-on-change; with --repeat, in
+more than half of its replays); 2 a replay failed with an error, or every judge call failed; 3 bad input or setup.`,
   )
   .action(
     async (
@@ -403,6 +417,13 @@ replays); 2 a replay failed with an error, or every judge call failed; 3 bad inp
         concurrency: o.concurrency,
         repeat: o.repeat,
         onDone: (d, c) => {
+          // Always on stderr, --json or not: the run ended for a reason other than the agent finishing.
+          const stop = c.final.stopReason;
+          if (stop === "max_tokens" || stop === "refusal") {
+            process.stderr.write(
+              `[${CLI_NAME}] warning: the replay of ${d.baselineId} ended with stop_reason ${stop}${stop === "refusal" ? " (the model refused)" : " (cut off: raise it with --param max_tokens=...)"}\n`,
+            );
+          }
           if (o.json) return;
           console.log(formatDiff(d));
           for (const w of c.replay?.warnings ?? []) console.log(`  note    ${w}`);
@@ -428,11 +449,21 @@ replays); 2 a replay failed with an error, or every judge call failed; 3 bad inp
         process.stderr.write(`${CLI_NAME}: stopped early: ${result.aborted}\n`);
         process.exitCode = 2;
       } else if (result.summary.verdicts.error || (judge && j.failed && !j.judged)) process.exitCode = 2;
-      else if (
-        o.failOnChange &&
-        (o.failOn === "answer" ? result.summary.answerChangedTraces : result.summary.changedTraces)
-      ) {
-        process.exitCode = 1;
+      else if (o.failOnChange) {
+        // A trace that could not be replayed in most of its runs is not "the same": a model switch that calls tools
+        // the recording never saw must fail CI, not pass it with nothing compared.
+        const unreplayable = unreplayableTraces(result.diffs);
+        if (unreplayable.length) {
+          process.stderr.write(
+            `[${CLI_NAME}] ${unreplayable.length} trace${unreplayable.length === 1 ? "" : "s"} could not be replayed: ${unreplayable.join(", ")}\n`,
+          );
+        }
+        if (
+          unreplayable.length ||
+          (o.failOn === "answer" ? result.summary.answerChangedTraces : result.summary.changedTraces)
+        ) {
+          process.exitCode = 1;
+        }
       }
     },
   );

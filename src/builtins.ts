@@ -21,6 +21,11 @@ const SKIP_DIRS = new Set([".git", "node_modules", ".tracewarp"]);
 /** A model writes the Grep pattern, so it runs in a worker that is stopped after this long (catastrophic regexes). */
 const GREP_TIMEOUT_MS = 5000;
 const MAX_GREP_BYTES = 64 * 1024 * 1024;
+/**
+ * Most text one result may carry. 2000 lines of 2000 characters is 4 MB, more than a model's context: the next API
+ * call would fail as too long, for a reason the real agent (whose tools cap their output) never had.
+ */
+const MAX_RESULT_CHARS = 256 * 1024;
 
 export interface BuiltinResult {
   content: string;
@@ -31,17 +36,38 @@ export class ClaudeCodeTools {
   private readonly root: string;
   /** The root as given, before symlinks are resolved (on macOS /var is /private/var). */
   private readonly givenRoot: string;
+  /** Folders the tools never show, real paths. */
+  private readonly exclude: string[];
 
   /**
    * @param root folder the tools may read
    * @param recordedCwd folder the session ran in when it was recorded; absolute paths under it are mapped to root
+   * @param opts.exclude folders inside the root to hide, such as the trace store: it holds the recorded answers and
+   *   the judge's cache, which a replayed model must not be able to read
    */
   constructor(
     root: string,
     private readonly recordedCwd?: string,
+    opts: { exclude?: string[] } = {},
   ) {
     this.givenRoot = resolve(root);
     this.root = realpathSync(this.givenRoot);
+    this.exclude = (opts.exclude ?? []).map((d) => {
+      try {
+        return realpathSync(resolve(d));
+      } catch {
+        return resolve(d);
+      }
+    });
+  }
+
+  private excluded(p: string): boolean {
+    return this.exclude.some((d) => within(d, p));
+  }
+
+  /** What a walk skips: tool folders, the excluded folders, and hidden files unless the call named a dot path. */
+  private skip(hidden: boolean): (full: string, name: string) => boolean {
+    return (full, name) => SKIP_DIRS.has(name) || this.excluded(full) || (!hidden && name.startsWith("."));
   }
 
   handles(name: string): boolean {
@@ -49,6 +75,15 @@ export class ClaudeCodeTools {
   }
 
   async call(name: string, input: unknown): Promise<BuiltinResult> {
+    const r = await this.run(name, input);
+    if (r.content.length <= MAX_RESULT_CHARS) return r;
+    return {
+      ...r,
+      content: `${r.content.slice(0, MAX_RESULT_CHARS)}\n\n[TraceWarp: output truncated at 256 KB of ${r.content.length} characters. Read a smaller part (offset and limit) or narrow the search.]`,
+    };
+  }
+
+  private async run(name: string, input: unknown): Promise<BuiltinResult> {
     const args = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
     try {
       switch (name) {
@@ -90,7 +125,7 @@ export class ClaudeCodeTools {
       if (!within(this.root, full)) throw new OutsideRoot(raw);
       throw e;
     }
-    if (!within(this.root, real)) throw new OutsideRoot(raw);
+    if (!within(this.root, real) || this.excluded(real)) throw new OutsideRoot(raw);
     return real;
   }
 
@@ -102,7 +137,12 @@ export class ClaudeCodeTools {
     // Not a FIFO or device: reading one would block forever.
     if (!st.isFile()) return err("Path is not a regular file.");
     if (st.size > MAX_FILE_BYTES) return err(`File is too large to read (${st.size} bytes).`);
-    const lines = readFileSync(file, "utf8").split("\n");
+    const buf = readFileSync(file);
+    // A NUL byte near the start means binary (as git and ripgrep judge it); as text it would be mojibake.
+    if (buf.subarray(0, 8192).includes(0)) {
+      return err("This is a binary file, so Read cannot show it as text.");
+    }
+    const lines = buf.toString("utf8").split("\n");
     if (lines.at(-1) === "") lines.pop();
     const offset = Math.max(1, num(a.offset) ?? 1);
     const limit = Math.max(1, num(a.limit) ?? MAX_READ_LINES);
@@ -121,7 +161,8 @@ export class ClaudeCodeTools {
     if (isAbsolute(pattern) || pattern.split(/[\\/]/).includes("..")) throw new OutsideRoot(pattern);
     const base = this.path(a.path);
     const globs = expandBraces(pattern);
-    const hits = walk(this.root, base)
+    const hidden = namesDotPath(pattern) || namesDotPath(relative(this.root, base));
+    const hits = walk(this.root, base, this.skip(hidden))
       .filter((f) => globs.some((g) => matchGlob(g, relative(base, f), true)))
       .map((p) => ({ p, mtime: statSync(p).mtimeMs }))
       .sort((x, y) => y.mtime - x.mtime || (x.p < y.p ? -1 : x.p > y.p ? 1 : 0));
@@ -152,7 +193,9 @@ export class ClaudeCodeTools {
     const target = this.path(a.path);
     const files: { rel: string; text: string }[] = [];
     let bytes = 0;
-    for (const f of isFile(target) ? [target] : walk(this.root, target)) {
+    // Like ripgrep (which Claude Code's Grep runs), hidden files are searched only when the path or glob names one.
+    const hidden = namesDotPath(relative(this.root, target)) || namesDotPath(a.glob);
+    for (const f of isFile(target) ? [target] : walk(this.root, target, this.skip(hidden))) {
       if (!matchesFilter(f, a)) continue;
       const text = readText(f);
       if (text === null) continue;
@@ -206,7 +249,7 @@ export class ClaudeCodeTools {
   private ls(a: Record<string, unknown>): BuiltinResult {
     const dir = this.path(a.path);
     const entries = readdirSync(dir, { withFileTypes: true })
-      .filter((e) => !SKIP_DIRS.has(e.name))
+      .filter((e) => !SKIP_DIRS.has(e.name) && !this.excluded(join(dir, e.name)))
       .map((e) => (e.isDirectory() ? `${e.name}/` : e.name))
       .sort();
     return ok(`- ${dir}${sep}\n${entries.map((e) => `  - ${e}`).join("\n")}`);
@@ -293,7 +336,12 @@ function isFile(p: string): boolean {
   }
 }
 
-function walk(root: string, dir: string): string[] {
+/** True when a path or pattern has a hidden folder or file in it, such as ".github/**" or ".env". */
+function namesDotPath(p: unknown): boolean {
+  return typeof p === "string" && p.split(/[\\/]/).some((seg) => seg.startsWith(".") && seg !== "." && seg !== "..");
+}
+
+function walk(root: string, dir: string, skip: (full: string, name: string) => boolean): string[] {
   const out: string[] = [];
   const visit = (d: string) => {
     let entries: import("node:fs").Dirent[];
@@ -303,8 +351,8 @@ function walk(root: string, dir: string): string[] {
       return;
     }
     for (const e of entries.sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0))) {
-      if (SKIP_DIRS.has(e.name)) continue;
       const full = join(d, e.name);
+      if (skip(full, e.name)) continue;
       // Symlinks are not followed, so a walk cannot leave the root.
       if (e.isDirectory()) visit(full);
       else if (e.isFile()) out.push(full);

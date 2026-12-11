@@ -192,14 +192,14 @@ describe("streams", () => {
 });
 
 describe("replay requests", () => {
-  it("merges object settings one level deep", () => {
+  it("replaces object settings whole and removes a setting set to null", () => {
     expect(
       mergeParams(
-        { output_config: { effort: "high", format: "x" }, max_tokens: 5 },
-        { output_config: { effort: "low" } },
+        { output_config: { effort: "high", format: "x" }, max_tokens: 5, thinking: { type: "adaptive" } },
+        { output_config: { effort: "low" }, thinking: null },
       ),
     ).toEqual({
-      output_config: { effort: "low", format: "x" },
+      output_config: { effort: "low" },
       max_tokens: 5,
     });
   });
