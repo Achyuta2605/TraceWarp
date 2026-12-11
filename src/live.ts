@@ -7,15 +7,51 @@ import { PRESETS } from "./presets.js";
  * Real MCP servers for "live" answers: read-only tool calls that a replay had no recording for. One connection per
  * server, opened on first use and closed when the replay ends.
  */
+/** How long one live call may take. The SDK's own default is 60 s, per call, and a replay may make many. */
+const CALL_TIMEOUT_MS = 30_000;
+/**
+ * Failed or timed-out calls in a row after which a server is given up on. One LiveTools serves a whole replay batch,
+ * so this lasts for the rest of the batch: a server that hung twice is down, and waiting on it in every later
+ * trace would cost the timeout each time.
+ */
+const MAX_FAILURES = 2;
+
 export class LiveTools {
   private readonly clients = new Map<string, Promise<Client>>();
+  /** Failures in a row, per server. */
+  private readonly failures = new Map<string, number>();
+  private readonly timeoutMs: number;
 
-  constructor(private readonly servers: Record<string, ServerConfig>) {}
+  constructor(
+    private readonly servers: Record<string, ServerConfig>,
+    opts: { timeoutMs?: number } = {},
+  ) {
+    this.timeoutMs = opts.timeoutMs ?? CALL_TIMEOUT_MS;
+  }
 
+  /**
+   * Calls a tool on a server. Throws when the server cannot be started, the call fails or times out, or the server
+   * has failed twice in a row already: a server that hangs would otherwise cost the timeout on every call. The
+   * resolver then falls back to the recording.
+   */
   async call(server: string, tool: string, args: unknown): Promise<{ content: unknown; isError: boolean }> {
-    const client = await this.connect(server);
-    const result = await client.callTool({ name: tool, arguments: (args ?? {}) as Record<string, unknown> });
-    return { content: result.content ?? [], isError: result.isError === true };
+    const failed = this.failures.get(server) ?? 0;
+    if (failed >= MAX_FAILURES) {
+      throw new Error(`stopped calling server "${server}" after ${failed} failed calls in a row`);
+    }
+    try {
+      const client = await this.connect(server);
+      const result = await client.callTool(
+        { name: tool, arguments: (args ?? {}) as Record<string, unknown> },
+        undefined,
+        { timeout: this.timeoutMs },
+      );
+      this.failures.set(server, 0);
+      return { content: result.content ?? [], isError: result.isError === true };
+    } catch (e) {
+      this.failures.set(server, failed + 1);
+      throw e;
+    }
   }
 
   private connect(name: string): Promise<Client> {

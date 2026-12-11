@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { constants } from "node:os";
 import { join, resolve } from "node:path";
 import { Command, InvalidArgumentError } from "commander";
 import spawn from "cross-spawn";
 import { CLI_NAME, CONFIG_FILE_NAME, DEFAULT_UPSTREAM, PRODUCT_NAME, UPSTREAM_ENV_VAR } from "./brand.js";
+import { CLAUDE_CODE_READ_TOOLS } from "./builtins.js";
 import { startRecordingProxy } from "./capture.js";
 import { ConfigError, denyTool, loadConfig } from "./config.js";
-import { diffTraces, summarize, type TraceDiff } from "./diff.js";
+import { diffTraces, failingTraces, summarize, type TraceDiff } from "./diff.js";
 import type { Changes } from "./engine.js";
 import { formatDiff, formatSummary, formatTrace, formatTraceList } from "./format.js";
 import { ClaudeJudge } from "./judge.js";
@@ -64,6 +66,11 @@ tools: {}
 #  mcp__docs__search:
 #    readOnly: true
 #    live: docs
+
+# Claude Code and Agent SDK agents: run Read, Grep, Glob and LS for real (read-only) in the recorded folder
+# when a replay makes a call the recording does not have. Same as --claude-code-tools.
+# builtins:
+#   claudeCode: { enabled: true }
 `;
 
 const program = new Command()
@@ -121,7 +128,7 @@ Examples:
         await proxy.close();
         recorder.flush();
         process.stderr.write(
-          `[${CLI_NAME}] ${recorder.tracesWritten} traces recorded from ${proxy.calls()} API calls\n`,
+          `[${CLI_NAME}] ${plural(recorder.tracesWritten, "trace")} recorded from ${plural(proxy.calls(), "API call")}\n`,
         );
         process.exit(code);
       };
@@ -142,16 +149,32 @@ Examples:
       }
       const child = spawn(command, args, {
         stdio: "inherit",
-        env: { ...process.env, ANTHROPIC_BASE_URL: proxy.url },
+        env: { ...process.env, ANTHROPIC_BASE_URL: proxy.url, ...noProxyFor(process.env) },
       });
-      for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => child.kill(sig));
+      // Ctrl+C in a terminal already reaches the agent (it is in the same process group). Forwarding it again would
+      // be a second Ctrl+C, which Node and Python agents treat as "quit now", so in a terminal only stay alive until
+      // it exits. Without a terminal (CI cancelling a job, `kill -INT`), the signal came to TraceWarp alone: pass it on.
+      process.on("SIGINT", () => {
+        if (!process.stdin.isTTY) child.kill("SIGINT");
+      });
+      for (const sig of ["SIGTERM", "SIGHUP"] as const) process.on(sig, () => child.kill(sig));
       child.on("error", (e) => {
         process.stderr.write(`[${CLI_NAME}] could not start ${command}: ${e.message}\n`);
         void stop(127);
       });
-      child.on("exit", (code, signal) => void stop(code ?? (signal ? 1 : 0)));
+      // Like a shell: an agent killed by a signal exits with 128 + the signal number (130 for SIGINT).
+      child.on("exit", (code, signal) => void stop(code ?? (signal ? 128 + (constants.signals[signal] ?? 0) : 0)));
     },
   );
+
+/**
+ * NO_PROXY values that keep the agent's calls to the local proxy off any HTTP_PROXY it inherited (a corporate
+ * proxy cannot reach 127.0.0.1 on this machine). Values already set are kept.
+ */
+function noProxyFor(env: NodeJS.ProcessEnv): Record<string, string> {
+  const add = (v: string | undefined) => (v ? `${v},127.0.0.1,localhost` : "127.0.0.1,localhost");
+  return { NO_PROXY: add(env.NO_PROXY ?? env.no_proxy), no_proxy: add(env.no_proxy ?? env.NO_PROXY) };
+}
 
 program
   .command("list")
@@ -190,6 +213,28 @@ function loadOrFail(ref: string): Trace {
   }
 }
 
+/** What a first-time user can do about the tool calls that stopped replays. */
+function missHints(diffs: TraceDiff[], builtinsOn: boolean, configured: string[]): string[] {
+  const missed = new Set(diffs.flatMap((d) => (d.unanswered ? [d.unanswered.name] : [])));
+  const hints: string[] = [];
+  const builtins = [...missed].filter((n) => (CLAUDE_CODE_READ_TOOLS as readonly string[]).includes(n));
+  if (builtins.length && !builtinsOn) {
+    hints.push(
+      `tip: ${builtins.join(", ")} had no recorded answer. Add --claude-code-tools to run them for real (read-only) in the recorded folder.`,
+    );
+  }
+  const servers = new Set([...missed].flatMap((n) => (n.startsWith("mcp__") ? [n.split("__")[1] ?? ""] : [])));
+  for (const c of configured) servers.delete(c);
+  if (servers.size) {
+    hints.push(
+      `tip: tools from MCP server ${[...servers].join(", ")} had no recorded answer. A read-only server can answer them live: see "servers" in ${CONFIG_FILE_NAME}.`,
+    );
+  }
+  return hints;
+}
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
 function parseParam(value: string, all: Record<string, unknown>): Record<string, unknown> {
   const eq = value.indexOf("=");
   if (eq <= 0) throw new InvalidArgumentError('use key=value, e.g. max_tokens=8000 or output_config={"effort":"high"}');
@@ -198,8 +243,9 @@ function parseParam(value: string, all: Record<string, unknown>): Record<string,
   let v: unknown = raw;
   try {
     v = JSON.parse(raw);
-  } catch {
-    // a plain string
+  } catch (e) {
+    // A plain string, unless it was meant to be JSON: a typo there would only fail later, on every API call.
+    if (/^\s*[[{"]/.test(raw)) throw new InvalidArgumentError(`${k}: not valid JSON (${(e as Error).message})`);
   }
   return { ...all, [k]: v };
 }
@@ -234,7 +280,12 @@ program
     collect,
     [] as string[],
   )
-  .option("--param <key=json>", "override a request setting, e.g. max_tokens=8000 (repeatable)", parseParam, {})
+  .option(
+    "--param <key=json>",
+    "set a request setting, replacing the recorded one; null removes it, e.g. max_tokens=8000 (repeatable)",
+    parseParam,
+    {},
+  )
   .option("-c, --config <path>", `replay settings (default: ./${CONFIG_FILE_NAME})`)
   .option("-j, --concurrency <n>", "replays to run at once", positiveInt, 2)
   .option("-r, --repeat <n>", "replay each trace n times, to tell real changes from run-to-run noise", positiveInt, 1)
@@ -265,8 +316,8 @@ program
   .addHelpText(
     "after",
     `
-Exit codes: 0 done; 1 a trace changed (only with --fail-on-change; with --repeat, in more than half of its
-replays); 2 a replay failed with an error, or every judge call failed; 3 bad input or setup.`,
+Exit codes: 0 done; 1 a trace changed or could not be replayed (only with --fail-on-change; with --repeat, in
+more than half of its replays); 2 a replay failed with an error, or every judge call failed; 3 bad input or setup.`,
   )
   .action(
     async (
@@ -389,6 +440,13 @@ replays); 2 a replay failed with an error, or every judge call failed; 3 bad inp
         concurrency: o.concurrency,
         repeat: o.repeat,
         onDone: (d, c) => {
+          // Always on stderr, --json or not: the run ended for a reason other than the agent finishing.
+          const stop = c.final.stopReason;
+          if (stop === "max_tokens" || stop === "refusal") {
+            process.stderr.write(
+              `[${CLI_NAME}] warning: the replay of ${d.baselineId} ended with stop_reason ${stop}${stop === "refusal" ? " (the model refused)" : " (cut off: raise it with --param max_tokens=...)"}\n`,
+            );
+          }
           if (o.json) return;
           console.log(formatDiff(d));
           for (const w of c.replay?.warnings ?? []) console.log(`  note    ${w}`);
@@ -404,6 +462,8 @@ replays); 2 a replay failed with an error, or every judge call failed; 3 bad inp
         console.log(`  report  ${join(result.dir, "report.html")}`);
       }
       if (o.writeRunDir) writeFileSync(o.writeRunDir, `${result.dir}\n`);
+      for (const h of missHints(result.diffs, config.builtins.claudeCode.enabled, Object.keys(config.servers)))
+        process.stderr.write(`[${CLI_NAME}] ${h}\n`);
       const j = result.summary.judge;
       if (judge && j.failed) {
         process.stderr.write(
@@ -414,11 +474,21 @@ replays); 2 a replay failed with an error, or every judge call failed; 3 bad inp
         process.stderr.write(`${CLI_NAME}: stopped early: ${result.aborted}\n`);
         process.exitCode = 2;
       } else if (result.summary.verdicts.error || (judge && j.failed && !j.judged)) process.exitCode = 2;
-      else if (
-        o.failOnChange &&
-        (o.failOn === "answer" ? result.summary.answerChangedTraces : result.summary.changedTraces)
-      ) {
-        process.exitCode = 1;
+      else if (o.failOnChange) {
+        // A trace that could not be replayed in most of its runs is not "the same": a model switch that calls tools
+        // the recording never saw must fail CI, not pass it with nothing compared.
+        const failing = failingTraces(result.diffs, o.failOn === "answer" ? "answer" : "any");
+        const unreplayable = failing.filter((id) =>
+          result.diffs.some((d) => d.baselineId === id && d.verdict === "unreplayable"),
+        );
+        if (unreplayable.length) {
+          process.stderr.write(
+            `[${CLI_NAME}] ${unreplayable.length} failing trace${unreplayable.length === 1 ? "" : "s"} could not be replayed in some runs: ${unreplayable.join(", ")}\n`,
+          );
+        }
+        if (failing.length) {
+          process.exitCode = 1;
+        }
       }
     },
   );
@@ -444,6 +514,7 @@ program
         changes: meta.changes ?? {},
         summary: summarize(diffs),
         diffs,
+        ...(typeof meta.aborted === "string" ? { aborted: meta.aborted } : {}),
       };
     } catch (e) {
       fail(`could not read run ${matches[0]}: ${(e as Error).message}`);
@@ -480,7 +551,10 @@ program
     }
     for (const t of result.changed) s.save(t);
     console.log(
-      `Matched ${result.matched} tool calls to AgentOverwatch (${result.unmatched} not found) across ${result.changed.length} traces.`,
+      `Matched ${result.matched} tool calls to AgentOverwatch (${result.unmatched} not found) across ${result.changed.length} traces.` +
+        (result.approximate
+          ? ` ${result.approximate} matched by tool name and time only (the log had cut their arguments short).`
+          : ""),
     );
   });
 

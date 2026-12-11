@@ -83,7 +83,7 @@ runs:
           if [ -f "$dir/summary.md" ]; then cat "$dir/summary.md" >> "$GITHUB_STEP_SUMMARY"; fi
         fi
         case $code in
-          1) echo "::error::TraceWarp: the agent behaved differently on recorded traces (see the job summary)" ;;
+          1) echo "::error::TraceWarp: the agent behaved differently on recorded traces, or some could not be replayed (see the job summary)" ;;
           2) echo "::error::TraceWarp: a replay failed with an error" ;;
           3) echo "::error::TraceWarp: bad input or setup (no traces, missing API key, or a bad flag)" ;;
         esac

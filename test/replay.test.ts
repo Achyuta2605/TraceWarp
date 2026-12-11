@@ -130,7 +130,7 @@ describe("replay engine", () => {
     expect(prompt).toContain("recorded: sunny in Paris");
   });
 
-  it("answers a repeated call with the recorded results in order, then reuses", async () => {
+  it("answers a repeated call with the recorded results in order, then reuses the last one", async () => {
     const base = recordedTrace({
       task: "poll",
       turns: [[toolUse("search", { query: "status" })], [toolUse("search", { query: "status" })], [text("ok")]],
@@ -146,7 +146,7 @@ describe("replay engine", () => {
       { content: [text("ok")] },
     ]);
     const cand = await replay(base, {}, { provider: p });
-    expect(resultsSent(p).map((r) => (r as { content: string }).content)).toEqual(["result 1", "result 2", "result 1"]);
+    expect(resultsSent(p).map((r) => (r as { content: string }).content)).toEqual(["result 1", "result 2", "result 2"]);
     expect(cand.steps[2]?.replay).toMatchObject({ tier: "exact", reused: true });
     expect(diffTraces(base, cand).firstDivergence).toMatchObject({ kind: "extra_call" });
   });
@@ -253,7 +253,7 @@ describe("tracewarp replay (CLI)", () => {
       expect(r.status).toBe(0);
       expect(r.stdout).toContain("UNREPLAYABLE");
       expect(r.stdout).toContain("get_weather → get_weather");
-      expect(r.stdout).toContain("1 runs replayed");
+      expect(r.stdout).toContain("1 run replayed");
       expect(api.bodies[0]).toMatchObject({ model: "claude-haiku-5-5", max_tokens: 321, stream: true });
       const noKey = await run(process.execPath, [CLI, "--dir", dir, "replay", "--all"], {
         env: { ...process.env, TRACEWARP_ANTHROPIC_API_KEY: "", ANTHROPIC_API_KEY: "" },

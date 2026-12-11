@@ -130,6 +130,10 @@ const HOP_HEADERS = new Set([
   "accept-encoding",
   "proxy-connection",
   "upgrade",
+  // Hop-by-hop too, and undici refuses a request that carries `expect` (curl sends it for bodies over 1 MB).
+  "expect",
+  "te",
+  "trailer",
 ]);
 
 /**
@@ -219,19 +223,27 @@ export async function startRecordingProxy(
     } catch (e) {
       if (clientGone) return;
       opts.onError?.(e as Error);
+      // fetch only says "fetch failed"; the reason (ECONNREFUSED, a TLS error) is in its cause.
+      const cause = (e as Error).cause instanceof Error ? `: ${((e as Error).cause as Error).message}` : "";
       res.writeHead(502, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
           type: "error",
-          error: { type: "api_error", message: `TraceWarp proxy could not reach ${upstream}: ${(e as Error).message}` },
+          error: {
+            type: "api_error",
+            message: `TraceWarp proxy could not reach ${upstream}: ${(e as Error).message}${cause}`,
+          },
         }),
       );
       return;
     }
-    const outHeaders: Record<string, string> = {};
+    const outHeaders: Record<string, string | string[]> = {};
     upstreamRes.headers.forEach((v, k) => {
-      if (!HOP_HEADERS.has(k) && k !== "content-encoding") outHeaders[k] = v;
+      if (!HOP_HEADERS.has(k) && k !== "content-encoding" && k !== "set-cookie") outHeaders[k] = v;
     });
+    // Each cookie is its own header; joining or overwriting them would lose all but one.
+    const cookies = upstreamRes.headers.getSetCookie();
+    if (cookies.length) outHeaders["set-cookie"] = cookies;
     res.writeHead(upstreamRes.status, upstreamRes.statusText, outHeaders);
     const record = isMessagesCall(method, target) && upstreamRes.ok;
     const kept: Buffer[] = [];

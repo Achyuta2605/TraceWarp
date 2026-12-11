@@ -200,7 +200,7 @@ describe("tracewarp replay for Claude Code (CLI)", () => {
       );
       expect(r.stderr).toContain("skipped 1 single calls with no tools");
       expect(r.status).toBe(0);
-      expect(r.stdout).toContain("1 runs replayed");
+      expect(r.stdout).toContain("1 run replayed");
       expect(r.stdout).toContain("live 1");
       expect(r.stdout).toContain("denied 1");
       const missing = await run(

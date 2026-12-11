@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { resolve, sep } from "node:path";
 import { ClaudeCodeTools } from "./builtins.js";
 import { type Config, defaultConfig } from "./config.js";
 import { LiveTools } from "./live.js";
@@ -21,7 +21,10 @@ export interface Changes {
   toolDescriptions?: Record<string, string>;
   /** Hides tools from the model, by name. */
   removeTools?: string[];
-  /** Merged over the recorded request settings, e.g. { max_tokens: 8000, output_config: { effort: "high" } }. */
+  /**
+   * Laid over the recorded request settings, e.g. { max_tokens: 8000, output_config: { effort: "high" } }. Each key
+   * replaces the recorded one whole; null removes it.
+   */
   params?: Record<string, unknown>;
 }
 
@@ -32,16 +35,31 @@ export interface ReplayOptions {
   simulator?: Provider;
   /** Shared live MCP connections. One is created (and closed) per replay when not given. */
   live?: LiveTools;
+  /** The trace store folder. The built-in file tools never show it: it holds the recorded answers. */
+  storeDir?: string;
 }
 
-/** Models that reject settings older models accepted. A replay onto them drops or rewrites those settings. */
-function quirks(model: string): { noSampling: boolean; noDisabledThinking: boolean; noForcedTool: boolean } {
+/**
+ * Models that reject settings other models accepted. A replay onto them drops or rewrites those settings.
+ * Older models lack newer settings: Claude Haiku 4.5 and Claude Sonnet 4.5 have no `effort` and no adaptive
+ * thinking (Haiku 4.5 takes manual thinking with budget_tokens), so a replay from a newer model onto them drops both.
+ */
+function quirks(model: string): {
+  noSampling: boolean;
+  noDisabledThinking: boolean;
+  noForcedTool: boolean;
+  noAdaptiveThinking: boolean;
+  noEffort: boolean;
+} {
   const m = model.replace(/^anthropic\./, "");
   const gen5 = /^claude-(opus-5|sonnet-5-5|fable|mythos|haiku-5)/.test(m);
+  const older = /^claude-(haiku-4-5|sonnet-4-5)/.test(m);
   return {
     noSampling: gen5 || /^claude-(opus-4-[78]|sonnet-5)/.test(m),
     noDisabledThinking: /^claude-(opus-5-5|sonnet-5-5|fable|mythos)/.test(m),
     noForcedTool: /^claude-(opus-5-5|sonnet-5-5|fable-5-[12]|mythos-5-[12])/.test(m),
+    noAdaptiveThinking: older,
+    noEffort: older,
   };
 }
 
@@ -54,6 +72,13 @@ export function candidateRequest(
   const warnings: string[] = [];
   const { messages: _messages, ...rest } = structuredClone(recorded);
   const body: Record<string, unknown> = mergeParams(rest, changes.params ?? {});
+  for (const [k, v] of Object.entries(changes.params ?? {})) {
+    const was = rest[k];
+    if (isPlainObject(v) && isPlainObject(was)) {
+      const lost = Object.keys(was).filter((key) => !(key in v));
+      if (lost.length) warnings.push(`--param ${k} replaces the recorded ${k}, which also had ${lost.join(", ")}`);
+    }
+  }
   if (changes.model) body.model = changes.model;
   if (changes.system !== undefined) body.system = changes.system;
   if (Array.isArray(body.tools)) {
@@ -76,6 +101,13 @@ export function candidateRequest(
         const d = changes.toolDescriptions?.[String(t.name)];
         return d === undefined ? t : { ...t, description: d };
       });
+    // A tool_choice naming a tool the request no longer carries is rejected by the API, so let the model choose.
+    const choice = body.tool_choice as { type?: string; name?: string } | undefined;
+    if (choice?.type === "tool" && choice.name && changes.removeTools?.includes(choice.name)) {
+      const { name: _name, ...rest } = choice;
+      body.tool_choice = { ...rest, type: "auto" };
+      warnings.push(`tool_choice named the removed tool "${choice.name}"; it is auto instead`);
+    }
   } else if (changes.toolDescriptions || changes.removeTools) {
     warnings.push("the recorded request has no tools to change");
   }
@@ -91,7 +123,21 @@ export function candidateRequest(
         }
       }
     }
+    const userSet = (k: string) => Boolean(changes.params && k in changes.params);
     const thinking = body.thinking as { type?: string } | undefined;
+    if (q.noAdaptiveThinking && thinking?.type === "adaptive" && !userSet("thinking")) {
+      delete body.thinking;
+      warnings.push(
+        `dropped thinking: adaptive: ${model} has no adaptive thinking (--param thinking=... to set budget_tokens)`,
+      );
+    }
+    const output = body.output_config as Record<string, unknown> | undefined;
+    if (q.noEffort && isPlainObject(output) && "effort" in output && !userSet("output_config")) {
+      const { effort, ...rest } = output;
+      if (Object.keys(rest).length) body.output_config = rest;
+      else delete body.output_config;
+      warnings.push(`dropped effort ${String(effort)}: ${model} does not accept effort`);
+    }
     if (q.noDisabledThinking && thinking && (thinking.type === "disabled" || thinking.type === "enabled")) {
       if (!changes.params || !("thinking" in changes.params)) {
         delete body.thinking;
@@ -109,12 +155,16 @@ export function candidateRequest(
   return { body, warnings };
 }
 
-/** Request settings with `params` laid over them; object settings (output_config, thinking) merge one level deep. */
+/**
+ * Request settings with `params` laid over them. A value replaces the recorded one whole and null removes the key:
+ * merging would keep recorded fields the new value leaves out, such as thinking's `display` next to
+ * `type: "disabled"`, which the API rejects.
+ */
 export function mergeParams(base: Record<string, unknown>, params: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = { ...base };
   for (const [k, v] of Object.entries(params)) {
-    const prev = out[k];
-    out[k] = isPlainObject(prev) && isPlainObject(v) ? { ...prev, ...v } : v;
+    if (v === null) delete out[k];
+    else out[k] = v;
   }
   return out;
 }
@@ -164,7 +214,12 @@ function fromMcpBlock(raw: unknown): Record<string, unknown> | undefined {
 }
 
 /** Claude Code's read-only tools for this replay, when the config turns them on and a folder is known. */
-function claudeCodeTools(config: Config, baseline: Trace, warnings: string[]): ClaudeCodeTools | undefined {
+function claudeCodeTools(
+  config: Config,
+  baseline: Trace,
+  warnings: string[],
+  storeDir?: string,
+): ClaudeCodeTools | undefined {
   const cc = config.builtins.claudeCode;
   if (!cc.enabled) return undefined;
   const root = cc.root ?? baseline.cwd;
@@ -174,13 +229,16 @@ function claudeCodeTools(config: Config, baseline: Trace, warnings: string[]): C
     );
     return undefined;
   }
-  // A recording started from the home folder (or /) would open all of it to the replay, ~/.ssh included.
-  if (!cc.root && [homedir(), "/"].includes(resolve(root))) {
+  // A recording started from the home folder, or a folder holding it (/, /home, /Users), would open all of it to
+  // the replay, ~/.ssh included. A root named on purpose is trusted.
+  const home = resolve(homedir());
+  const r = resolve(root);
+  if (!cc.root && (r === home || r === "/" || home.startsWith(r.endsWith(sep) ? r : `${r}${sep}`))) {
     warnings.push(`built-in Claude Code tools are off: the recorded folder is ${root}; name a narrower one`);
     return undefined;
   }
   try {
-    return new ClaudeCodeTools(root, baseline.cwd);
+    return new ClaudeCodeTools(root, baseline.cwd, storeDir ? { exclude: [storeDir] } : {});
   } catch (e) {
     warnings.push(`built-in Claude Code tools are off: cannot open ${root} (${(e as Error).message})`);
     return undefined;
@@ -236,10 +294,11 @@ export async function replay(baseline: Trace, changes: Changes, opts: ReplayOpti
   const first = structuredClone(base);
   const ownLive = !opts.live && Object.keys(config.servers).length > 0;
   const live = opts.live ?? (ownLive ? new LiveTools(config.servers) : undefined);
-  const builtins = claudeCodeTools(config, baseline, warnings);
+  const builtins = claudeCodeTools(config, baseline, warnings, opts.storeDir);
   const resolver = new Resolver(baseline.steps, {
     config,
-    tools: base.tools as unknown[] | undefined,
+    // The current list, so the simulator also knows tools offered later in the replay (offerLaterTools).
+    tools: () => base.tools as unknown[] | undefined,
     ...(live ? { live } : {}),
     ...(builtins ? { builtins } : {}),
     simulator: opts.simulator ?? opts.provider,
@@ -252,6 +311,7 @@ export async function replay(baseline: Trace, changes: Changes, opts: ReplayOpti
   let status: Trace["status"] = "max_turns";
   let error: string | undefined;
   let errorStatus: number | undefined;
+  let firstTurn = true;
 
   try {
     for (let turn = 0; turn < config.replay.maxTurns; turn++) {
@@ -275,6 +335,17 @@ export async function replay(baseline: Trace, changes: Changes, opts: ReplayOpti
       const uses = response.content.filter((b) => b.type === "tool_use");
       if (response.stop_reason !== "tool_use" || uses.length === 0) {
         status = "complete";
+        if (response.stop_reason === "max_tokens") {
+          // A tool call the token limit cut off was never made: the agent did not finish.
+          if (response.content.at(-1)?.type === "tool_use") status = "incomplete";
+          warnings.push(
+            `the replay ended at max_tokens (${String(base.max_tokens)}): its last answer was cut off; --param max_tokens=... to raise it`,
+          );
+        } else if (response.stop_reason === "refusal") {
+          warnings.push(
+            `${String(base.model)} refused to continue (stop_reason refusal); the final answer is empty or partial`,
+          );
+        }
         break;
       }
       const results: Record<string, unknown>[] = [];
@@ -292,11 +363,13 @@ export async function replay(baseline: Trace, changes: Changes, opts: ReplayOpti
         });
       }
       // A forced tool_choice is almost always meant for the first turn only; forcing it on every turn would loop.
-      if (turn === 0 && isForced(base.tool_choice)) {
+      // The first turn is the first that is not pause_turn: a paused turn is the same turn, continued.
+      if (firstTurn && isForced(base.tool_choice)) {
         const { name: _name, ...rest } = base.tool_choice as Record<string, unknown>;
         base.tool_choice = { ...rest, type: "auto" };
         warnings.push("tool_choice was forced; it applies to the first turn only and is auto after that");
       }
+      firstTurn = false;
       offerLaterTools(base, baseline.laterTools, results, changes);
       const user = { role: "user", content: results } as unknown as MessageParam;
       messages.push(user);

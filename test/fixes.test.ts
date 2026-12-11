@@ -192,14 +192,14 @@ describe("streams", () => {
 });
 
 describe("replay requests", () => {
-  it("merges object settings one level deep", () => {
+  it("replaces object settings whole and removes a setting set to null", () => {
     expect(
       mergeParams(
-        { output_config: { effort: "high", format: "x" }, max_tokens: 5 },
-        { output_config: { effort: "low" } },
+        { output_config: { effort: "high", format: "x" }, max_tokens: 5, thinking: { type: "adaptive" } },
+        { output_config: { effort: "low" }, thinking: null },
       ),
     ).toEqual({
-      output_config: { effort: "low", format: "x" },
+      output_config: { effort: "low" },
       max_tokens: 5,
     });
   });
@@ -322,7 +322,7 @@ describe("tracewarp replay exit codes (CLI)", () => {
       });
       expect(r.status).toBe(1);
       expect(r.stdout).toContain("CHANGED");
-      expect(r.stdout).toContain("1 runs replayed");
+      expect(r.stdout).toContain("1 run replayed");
       expect(r.stderr).toContain("skipped 1 traces");
       const plain = await run(process.execPath, [CLI, "--dir", dir, "replay", "--all", "--include-incomplete"], {
         env,
