@@ -129,7 +129,14 @@ export async function runReplays(opts: {
   const diffs = done.map((r) => r.diff);
   const summary = summarize(diffs);
   const createdAt = Date.now();
-  const report = { runId: id, createdAt, changes: describeRunChanges(opts.changes), summary, diffs };
+  const report = {
+    runId: id,
+    createdAt,
+    changes: describeRunChanges(opts.changes),
+    summary,
+    diffs,
+    ...(aborted ? { aborted } : {}),
+  };
   writeFileSync(join(dir, "report.html"), renderReport(report));
   writeFileSync(join(dir, "summary.md"), renderMarkdown(report));
   writeFileSync(join(dir, "diffs.json"), `${JSON.stringify(diffs, null, 2)}\n`);

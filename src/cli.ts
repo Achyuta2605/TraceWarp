@@ -526,7 +526,10 @@ program
     }
     for (const t of result.changed) s.save(t);
     console.log(
-      `Matched ${result.matched} tool calls to AgentOverwatch (${result.unmatched} not found) across ${result.changed.length} traces.`,
+      `Matched ${result.matched} tool calls to AgentOverwatch (${result.unmatched} not found) across ${result.changed.length} traces.` +
+        (result.approximate
+          ? ` ${result.approximate} matched by tool name and time only (the log had cut their arguments short).`
+          : ""),
     );
   });
 
