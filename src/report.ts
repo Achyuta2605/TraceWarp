@@ -13,6 +13,8 @@ export interface ReportInput {
   changes: Record<string, unknown>;
   summary: RunSummary;
   diffs: TraceDiff[];
+  /** Why the run stopped before replaying everything, when it did. */
+  aborted?: string;
 }
 
 const esc = (s: unknown) =>
@@ -110,7 +112,7 @@ table.paths th{text-align:left;color:var(--muted);font-weight:500;width:90px;pad
 </style></head><body><main>
 <h1>Replay ${esc(r.runId)}</h1>
 <p class="sub">${new Date(r.createdAt).toISOString().replace("T", " ").slice(0, 16)} UTC · ${describeChanges(r.changes)}</p>
-<div class="cards">
+${r.aborted ? `<p class="verdict-line"><strong>Stopped early:</strong> ${esc(r.aborted)}. Only the runs below were replayed.</p>\n` : ""}<div class="cards">
 <div class="card same"><b>${v.same}</b><span>same</span></div>
 <div class="card changed"><b>${v.changed}</b><span>changed</span></div>
 <div class="card unreplayable"><b>${v.unreplayable}</b><span>unreplayable</span></div>
@@ -172,6 +174,7 @@ export function renderMarkdown(r: ReportInput): string {
     "",
     `Change: ${changes}`,
     "",
+    ...(r.aborted ? [`**Stopped early:** ${mdText(r.aborted)}. Only the runs below were replayed.`, ""] : []),
     `**${v.same} same · ${v.changed} changed · ${v.unreplayable} unreplayable · ${v.error} error** across ${s.traces} traces${s.runs > s.traces ? ` (${Math.round(s.runs / s.traces)} replays each)` : ""}.`,
     `Cost ${money(s.costUsd.baseline)} → ${money(s.costUsd.candidate)}${change(s.costUsd.baseline, s.costUsd.candidate)}, time ${(s.latencyMs.baseline / 1000).toFixed(1)}s → ${(s.latencyMs.candidate / 1000).toFixed(1)}s${change(s.latencyMs.baseline, s.latencyMs.candidate)}.`,
     ...(s.judge.judged || s.judge.failed

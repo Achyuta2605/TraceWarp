@@ -489,6 +489,7 @@ program
         changes: meta.changes ?? {},
         summary: summarize(diffs),
         diffs,
+        ...(typeof meta.aborted === "string" ? { aborted: meta.aborted } : {}),
       };
     } catch (e) {
       fail(`could not read run ${matches[0]}: ${(e as Error).message}`);

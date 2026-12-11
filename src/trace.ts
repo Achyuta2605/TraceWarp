@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
 import { DIR_ENV_VAR, HOME_DIR_NAME } from "./brand.js";
-import { costUsd, type TokenUsage } from "./pricing.js";
+import { cacheNeutralCostUsd, costUsd, type TokenUsage } from "./pricing.js";
 
 /**
  * A trace is one agent task: it starts at a user message, runs through every model turn and tool call, and ends
@@ -182,18 +182,26 @@ export function deriveSteps(exchanges: Exchange[]): ToolStep[] {
   return steps;
 }
 
+/** Token counts of one exchange, with the 1-hour share of cache writes when the response breaks it down. */
+export function exchangeUsage(ex: Exchange): TokenUsage {
+  const r = ex.response.usage;
+  const one: TokenUsage = {
+    inputTokens: r?.input_tokens ?? 0,
+    outputTokens: r?.output_tokens ?? 0,
+    cacheReadTokens: r?.cache_read_input_tokens ?? 0,
+    cacheWriteTokens: r?.cache_creation_input_tokens ?? 0,
+  };
+  const write1h = r?.cache_creation?.ephemeral_1h_input_tokens;
+  if (write1h) one.cacheWrite1hTokens = write1h;
+  return one;
+}
+
 export function sumUsage(model: string, exchanges: Exchange[]): Trace["usage"] {
   const u: TokenUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
   let latencyMs = 0;
   let cost: number | null = 0;
   for (const ex of exchanges) {
-    const r = ex.response.usage;
-    const one: TokenUsage = {
-      inputTokens: r?.input_tokens ?? 0,
-      outputTokens: r?.output_tokens ?? 0,
-      cacheReadTokens: r?.cache_read_input_tokens ?? 0,
-      cacheWriteTokens: r?.cache_creation_input_tokens ?? 0,
-    };
+    const one = exchangeUsage(ex);
     u.inputTokens += one.inputTokens;
     u.outputTokens += one.outputTokens;
     u.cacheReadTokens += one.cacheReadTokens;
@@ -204,6 +212,21 @@ export function sumUsage(model: string, exchanges: Exchange[]): Trace["usage"] {
     cost = cost === null || c === null ? null : cost + c;
   }
   return { ...u, costUsd: cost, latencyMs };
+}
+
+/**
+ * The cache-neutral cost of a trace (see cacheNeutralCostUsd), priced exchange by exchange as costUsd is: by the
+ * model that answered, and with long-context tiers chosen per request. A trace without exchanges falls back to
+ * its usage totals.
+ */
+export function traceCacheNeutralCostUsd(t: Pick<Trace, "request" | "exchanges" | "usage">): number | null {
+  if (!t.exchanges.length) return cacheNeutralCostUsd(t.request.model, t.usage);
+  let cost: number | null = 0;
+  for (const ex of t.exchanges) {
+    const c = cacheNeutralCostUsd(ex.response.model || t.request.model, exchangeUsage(ex));
+    cost = cost === null || c === null ? null : cost + c;
+  }
+  return cost;
 }
 
 /** Builds a trace from its exchanges. Steps, final answer and usage are always recomputed. */
