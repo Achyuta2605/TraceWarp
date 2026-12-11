@@ -20,7 +20,7 @@ export interface RunResult {
   diffs: TraceDiff[];
   summary: RunSummary;
   candidates: Trace[];
-  /** Set when the run stopped early because the API refused the key: no point replaying the rest. */
+  /** Set when the run stopped early because the API refused the key or the model: no point replaying the rest. */
   aborted?: string;
 }
 
@@ -32,8 +32,19 @@ function describeRunChanges(c: Changes): Record<string, unknown> {
   return out;
 }
 
-/** Statuses that will fail every remaining replay the same way. */
-const FATAL_STATUS = new Set([401, 403]);
+/**
+ * Why every remaining replay would fail the same way, or undefined. A refused key (401, 403) or a model the API
+ * does not know (404, or a 400 that says the model is invalid: a typo in --model) fails every trace and repeat,
+ * so the batch stops at the first one instead of paying for and printing the same error over and over.
+ */
+export function fatalReason(status: number | undefined, error = ""): string | undefined {
+  if (status === 401 || status === 403) return `the API refused the request (${status}): ${error}`.trim();
+  const modelError =
+    status === 404 ||
+    (status === 400 && /model/i.test(error) && /invalid|unknown|not found|does not exist/i.test(error));
+  if (modelError) return `the API does not know the model, or the address (${status}); check --model: ${error}`.trim();
+  return undefined;
+}
 
 /** A replay that crashed (a bug or an unexpected tool error) still gets a trace, so the batch carries on. */
 function crashed(baseline: Trace, e: unknown): Trace {
@@ -82,14 +93,13 @@ export async function runReplays(opts: {
           provider: opts.provider,
           config: opts.config,
           ...(live ? { live } : {}),
+          storeDir: opts.store.dir,
         });
       } catch (e) {
         candidate = crashed(baseline, e);
       }
-      const status = candidate.replay?.errorStatus;
-      if (status !== undefined && FATAL_STATUS.has(status)) {
-        aborted = `the API refused the request (${status}): ${candidate.replay?.error ?? ""}`.trim();
-      }
+      const fatal = fatalReason(candidate.replay?.errorStatus, candidate.replay?.error);
+      if (fatal) aborted = fatal;
       opts.store.save(candidate, candidatesDir);
       let diff = diffTraces(baseline, candidate);
       if (opts.judge && (diff.verdict === "same" || diff.verdict === "changed")) {

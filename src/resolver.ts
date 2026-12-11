@@ -30,8 +30,11 @@ export interface ToolCall {
 
 export interface ResolverOptions {
   config: Config;
-  /** Tool definitions from the request, used to brief the simulator. */
-  tools?: unknown[];
+  /**
+   * Tool definitions from the request, used to brief the simulator. A function gives the list as it is now, so
+   * tools offered partway through a replay are known too.
+   */
+  tools?: unknown[] | (() => unknown[] | undefined);
   live?: LiveTools;
   /** Claude Code's read-only file tools, run against a folder on disk. */
   builtins?: ClaudeCodeTools;
@@ -119,12 +122,20 @@ export class Resolver {
     );
   }
 
-  /** Prefers a recorded call not used yet; falls back to reusing one. */
-  private pick<T extends { index: number }>(list: T[]): (T & { reused: boolean }) | undefined {
+  /**
+   * Prefers a recorded call not used yet; falls back to reusing one. The reused one is the last recorded of the
+   * best matches: a poll recorded as pending, pending, done must keep answering done, or the replay polls until
+   * maxTurns.
+   */
+  private pick<T extends { index: number; similarity?: number }>(list: T[]): (T & { reused: boolean }) | undefined {
     const fresh = list.find((c) => !this.used.has(c.index));
     if (fresh) return { ...fresh, reused: false };
-    const again = list[0];
-    return again ? { ...again, reused: true } : undefined;
+    const best = list[0];
+    if (!best) return undefined;
+    const again = list
+      .filter((c) => c.similarity === best.similarity)
+      .reduce((last, c) => (c.index > last.index ? c : last), best);
+    return { ...again, reused: true };
   }
 
   private answer(c: { step: ToolStep; index: number; reused: boolean }, info: ReplayInfo): ToolAnswer {
@@ -141,7 +152,8 @@ export class Resolver {
   }
 
   private async simulate(call: ToolCall): Promise<ToolAnswer> {
-    const def = (this.opts.tools ?? []).find((t) => (t as { name?: string }).name === call.name);
+    const tools = typeof this.opts.tools === "function" ? this.opts.tools() : this.opts.tools;
+    const def = (tools ?? []).find((t) => (t as { name?: string }).name === call.name);
     const examples = this.recorded
       .filter((s) => s.name === call.name && s.result !== null)
       .slice(0, 3)

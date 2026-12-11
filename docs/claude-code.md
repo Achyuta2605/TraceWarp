@@ -124,8 +124,8 @@ An independent review of this work then found more, all fixed with tests:
 - A deferred tool was offered when the model never searched for it. This could have hidden the Haiku
   regression.
 - A replay could crash with a `tool_reference` to a removed tool.
-- A recording started from the home folder would have opened it all to the replay. It is now refused unless a
-  folder is named.
+- A recording started from the home folder, or a folder holding it (`/home`, `/Users`), would have opened it all
+  to the replay. It is now refused unless a folder is named.
 
 ## Limits
 

@@ -29,7 +29,7 @@ describe("json helpers", () => {
     expect(inputSimilarity({ path: "src/app.ts" }, { path: "src/app.ts" })).toBe(1);
     expect(inputSimilarity({ path: "src/app.ts" }, { path: "./src/app.ts" })).toBeGreaterThan(0.8);
     expect(inputSimilarity({ city: "Paris" }, { city: "Tokyo" })).toBeLessThan(0.5);
-    expect(inputSimilarity({ a: 1, b: 2 }, { a: 1 })).toBe(0.5);
+    expect(inputSimilarity({ a: 1, b: 2 }, { a: 1 })).toBe(0.9);
     expect(inputSimilarity({}, {})).toBe(1);
   });
 

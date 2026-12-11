@@ -100,30 +100,83 @@ function levenshtein(a: string, b: string): number {
 }
 
 /**
- * How alike two tool inputs are, in [0, 1]. Every leaf path counts once; a path on one side only scores 0.
- * Prose strings score by text similarity; numbers and identifier-like strings (ids, codes, paths) must match
- * exactly, because "order 1001" and "order 1002" are different calls however alike they look.
+ * How alike two tool inputs are, in [0, 1]: the mean similarity of the paths both sides have, less a small
+ * penalty for each path only one side has. An optional setting such as Read's `limit` makes a call a little less
+ * alike, not half as alike. Prose strings score by text similarity; numbers and identifier-like strings (ids,
+ * codes, paths) must match exactly, because "order 1001" and "order 1002" are different calls however alike they
+ * look.
  */
 export function inputSimilarity(a: unknown, b: unknown): number {
   const x = flatten(a);
   const y = flatten(b);
-  const paths = new Set([...x.keys(), ...y.keys()]);
-  if (paths.size === 0) return 1;
+  const all = new Set([...x.keys(), ...y.keys()]);
+  if (all.size === 0) return 1;
+  // Free-text notes that say why a call is made (Bash and Task's `description`) differ from run to run without
+  // changing what the call does, so they do not count, unless there is nothing else to compare.
+  const counted = [...all].filter((p) => !FREE_TEXT.has(p));
+  const paths = counted.length ? counted : [...all];
+  let shared = 0;
   let total = 0;
+  let oneSided = 0;
   for (const path of paths) {
-    if (!x.has(path) || !y.has(path)) continue;
-    total += leafSimilarity(x.get(path), y.get(path));
+    if (!x.has(path) || !y.has(path)) {
+      oneSided++;
+      continue;
+    }
+    const s = leafSimilarity(x.get(path), y.get(path));
+    // A differing id, number or path anywhere makes it another call, whatever the rest says.
+    if (s === 0) return 0;
+    shared++;
+    total += s;
   }
-  return total / paths.size;
+  if (!shared) return 0;
+  return Math.max(0, total / shared - ONE_SIDED_PENALTY * oneSided);
 }
+
+/** Top-level arguments that hold prose about the call, not what it acts on. */
+const FREE_TEXT = new Set(["description"]);
+/** What a path present on one side only costs: one extra optional setting still clears the 0.85 default. */
+const ONE_SIDED_PENALTY = 0.1;
 
 function leafSimilarity(a: unknown, b: unknown): number {
   if (deepEqual(a, b)) return 1;
   if (typeof a === "string" && typeof b === "string") {
     if (isIdentifier(a) || isIdentifier(b)) return sameIdentifier(a, b) ? 1 : 0;
-    return textSimilarity(a, b);
+    return proseSimilarity(a, b);
   }
   return 0;
+}
+
+/**
+ * Prose with ids in it ("status of order 1001", "read logs/2026-11-01.txt"): the id-like words must be the same
+ * (in any order), and only the other words are compared by text similarity. Without this, one changed digit in a
+ * sentence scores 0.95 and answers a different call.
+ */
+function proseSimilarity(a: string, b: string): number {
+  const x = splitProse(a);
+  const y = splitProse(b);
+  if (x.ids.length !== y.ids.length) return 0;
+  const left = [...y.ids];
+  for (const id of x.ids) {
+    const i = left.findIndex((other) => sameIdentifier(id, other));
+    if (i < 0) return 0;
+    left.splice(i, 1);
+  }
+  if (!x.words.length && !y.words.length) return 1;
+  return textSimilarity(x.words.join(" "), y.words.join(" "));
+}
+
+function splitProse(s: string): { ids: string[]; words: string[] } {
+  const ids: string[] = [];
+  const words: string[] = [];
+  for (const raw of s.split(/\s+/)) {
+    // Sentence punctuation and quotes around a word are not part of it ("runbook." is the word "runbook").
+    const t = raw.replace(/^["'`([{<]+|["'`)\]}>,;:!?.]+$/g, "");
+    if (!t) continue;
+    if (/\d/.test(t) || /[/\\.\-_:]/.test(t)) ids.push(t);
+    else words.push(t);
+  }
+  return { ids, words };
 }
 
 /** Identifiers compare exactly, apart from the spelling of a relative path ("./src/a.ts" = "src/a.ts"). */
