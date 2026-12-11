@@ -32,6 +32,10 @@ export interface TraceDiff {
   /** The user's request that started the task. */
   task: string;
   verdict: Verdict;
+  /** Why the replay failed (verdict "error"), as the API or the engine said it. */
+  error?: string;
+  /** The recorded tool call nothing could answer (verdict "unreplayable"). */
+  unanswered?: { step: number; name: string };
   firstDivergence: Divergence | null;
   tools: {
     baseline: string[];
@@ -238,11 +242,15 @@ export function diffTraces(baseline: Trace, candidate: Trace): TraceDiff {
   if (candidate.status === "error") verdict = "error";
   else if (candidate.status === "unreplayable") verdict = "unreplayable";
 
+  const missIndex = b.findIndex((s) => s.replay?.tier === "unreplayable");
+  const miss = b[missIndex];
   return {
     baselineId: baseline.id,
     candidateId: candidate.id,
     task: taskText(baseline),
     verdict,
+    ...(verdict === "error" && candidate.replay?.error ? { error: candidate.replay.error } : {}),
+    ...(verdict === "unreplayable" && miss ? { unanswered: { step: missIndex, name: miss.name } } : {}),
     firstDivergence,
     tools: {
       baseline: a.map((s) => s.name),

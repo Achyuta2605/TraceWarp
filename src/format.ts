@@ -67,6 +67,10 @@ export function formatTrace(t: Trace): string {
 }
 
 export function describeDivergence(d: TraceDiff): string {
+  if (d.verdict === "error" && d.error) return `replay failed: ${cut(d.error, 160)}`;
+  if (d.verdict === "unreplayable" && d.unanswered) {
+    return `step ${d.unanswered.step + 1}: nothing could answer ${d.unanswered.name}, so the replay stopped`;
+  }
   const f = d.firstDivergence;
   if (!f) return "no divergence";
   const at = `step ${f.step + 1}`;
@@ -131,11 +135,13 @@ export function formatSummary(s: RunSummary, label: string): string {
     .map(([t, n]) => `${t} ${n}`)
     .join(", ");
   return [
-    `${label}: ${s.runs} runs replayed`,
+    `${label}: ${s.runs} ${s.runs === 1 ? "run" : "runs"} replayed`,
     `  same ${v.same} · changed ${v.changed} · unreplayable ${v.unreplayable} · error ${v.error}`,
     `  tool path changed ${pct(s.toolPathChanged)} · arguments drifted ${pct(s.argumentsDrifted)} · final answer changed ${pct(s.answerChanged)}`,
-    `  cost${s.excluded ? ` (of the ${s.runs - s.excluded} comparable runs)` : ""} ${money(s.costUsd.baseline)} → ${money(s.costUsd.candidate)}${change(s.costUsd.baseline, s.costUsd.candidate)}` +
-      ` · time ${(s.latencyMs.baseline / 1000).toFixed(1)}s → ${(s.latencyMs.candidate / 1000).toFixed(1)}s${change(s.latencyMs.baseline, s.latencyMs.candidate)}`,
+    s.excluded === s.runs
+      ? "  cost and time: no run finished, so nothing to compare"
+      : `  cost${s.excluded ? ` (of the ${s.runs - s.excluded} comparable runs)` : ""} ${money(s.costUsd.baseline)} → ${money(s.costUsd.candidate)}${change(s.costUsd.baseline, s.costUsd.candidate)}` +
+        ` · time ${(s.latencyMs.baseline / 1000).toFixed(1)}s → ${(s.latencyMs.candidate / 1000).toFixed(1)}s${change(s.latencyMs.baseline, s.latencyMs.candidate)}`,
     ...(tiers ? [`  tool calls answered by: ${tiers}`] : []),
     ...(s.judge.judged || s.judge.failed
       ? [`  judge: ${s.judge.judged} answers ruled, ${s.judge.failed} failed, cost ${money(s.judge.costUsd)}`]

@@ -253,7 +253,7 @@ describe("tracewarp replay (CLI)", () => {
       expect(r.status).toBe(0);
       expect(r.stdout).toContain("UNREPLAYABLE");
       expect(r.stdout).toContain("get_weather → get_weather");
-      expect(r.stdout).toContain("1 runs replayed");
+      expect(r.stdout).toContain("1 run replayed");
       expect(api.bodies[0]).toMatchObject({ model: "claude-haiku-5-5", max_tokens: 321, stream: true });
       const noKey = await run(process.execPath, [CLI, "--dir", dir, "replay", "--all"], {
         env: { ...process.env, TRACEWARP_ANTHROPIC_API_KEY: "", ANTHROPIC_API_KEY: "" },

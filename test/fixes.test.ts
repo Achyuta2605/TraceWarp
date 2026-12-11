@@ -322,7 +322,7 @@ describe("tracewarp replay exit codes (CLI)", () => {
       });
       expect(r.status).toBe(1);
       expect(r.stdout).toContain("CHANGED");
-      expect(r.stdout).toContain("1 runs replayed");
+      expect(r.stdout).toContain("1 run replayed");
       expect(r.stderr).toContain("skipped 1 traces");
       const plain = await run(process.execPath, [CLI, "--dir", dir, "replay", "--all", "--include-incomplete"], {
         env,

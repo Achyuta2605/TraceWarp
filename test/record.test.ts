@@ -265,7 +265,7 @@ describe("tracewarp record (CLI)", () => {
         ],
         { cwd: ROOT, env: { ...process.env, ANTHROPIC_API_KEY: "test" } },
       );
-      expect(r.stderr).toContain("1 traces recorded from 3 API calls");
+      expect(r.stderr).toContain("1 trace recorded from 3 API calls");
       expect(r.stdout).toContain("retry 3 times");
       expect(r.status).toBe(0);
       const [t] = new TraceStore(join(tmp.dir, ".tw")).list();

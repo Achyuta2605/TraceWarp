@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { Command, InvalidArgumentError } from "commander";
 import spawn from "cross-spawn";
 import { CLI_NAME, CONFIG_FILE_NAME, DEFAULT_UPSTREAM, PRODUCT_NAME, UPSTREAM_ENV_VAR } from "./brand.js";
+import { CLAUDE_CODE_READ_TOOLS } from "./builtins.js";
 import { startRecordingProxy } from "./capture.js";
 import { ConfigError, denyTool, loadConfig } from "./config.js";
 import { diffTraces, failingTraces, summarize, type TraceDiff } from "./diff.js";
@@ -65,6 +66,11 @@ tools: {}
 #  mcp__docs__search:
 #    readOnly: true
 #    live: docs
+
+# Claude Code and Agent SDK agents: run Read, Grep, Glob and LS for real (read-only) in the recorded folder
+# when a replay makes a call the recording does not have. Same as --claude-code-tools.
+# builtins:
+#   claudeCode: { enabled: true }
 `;
 
 const program = new Command()
@@ -122,7 +128,7 @@ Examples:
         await proxy.close();
         recorder.flush();
         process.stderr.write(
-          `[${CLI_NAME}] ${recorder.tracesWritten} traces recorded from ${proxy.calls()} API calls\n`,
+          `[${CLI_NAME}] ${plural(recorder.tracesWritten, "trace")} recorded from ${plural(proxy.calls(), "API call")}\n`,
         );
         process.exit(code);
       };
@@ -207,6 +213,28 @@ function loadOrFail(ref: string): Trace {
   }
 }
 
+/** What a first-time user can do about the tool calls that stopped replays. */
+function missHints(diffs: TraceDiff[], builtinsOn: boolean, configured: string[]): string[] {
+  const missed = new Set(diffs.flatMap((d) => (d.unanswered ? [d.unanswered.name] : [])));
+  const hints: string[] = [];
+  const builtins = [...missed].filter((n) => (CLAUDE_CODE_READ_TOOLS as readonly string[]).includes(n));
+  if (builtins.length && !builtinsOn) {
+    hints.push(
+      `tip: ${builtins.join(", ")} had no recorded answer. Add --claude-code-tools to run them for real (read-only) in the recorded folder.`,
+    );
+  }
+  const servers = new Set([...missed].flatMap((n) => (n.startsWith("mcp__") ? [n.split("__")[1] ?? ""] : [])));
+  for (const c of configured) servers.delete(c);
+  if (servers.size) {
+    hints.push(
+      `tip: tools from MCP server ${[...servers].join(", ")} had no recorded answer. A read-only server can answer them live: see "servers" in ${CONFIG_FILE_NAME}.`,
+    );
+  }
+  return hints;
+}
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
 function parseParam(value: string, all: Record<string, unknown>): Record<string, unknown> {
   const eq = value.indexOf("=");
   if (eq <= 0) throw new InvalidArgumentError('use key=value, e.g. max_tokens=8000 or output_config={"effort":"high"}');
@@ -215,8 +243,9 @@ function parseParam(value: string, all: Record<string, unknown>): Record<string,
   let v: unknown = raw;
   try {
     v = JSON.parse(raw);
-  } catch {
-    // a plain string
+  } catch (e) {
+    // A plain string, unless it was meant to be JSON: a typo there would only fail later, on every API call.
+    if (/^\s*[[{"]/.test(raw)) throw new InvalidArgumentError(`${k}: not valid JSON (${(e as Error).message})`);
   }
   return { ...all, [k]: v };
 }
@@ -433,6 +462,8 @@ more than half of its replays); 2 a replay failed with an error, or every judge 
         console.log(`  report  ${join(result.dir, "report.html")}`);
       }
       if (o.writeRunDir) writeFileSync(o.writeRunDir, `${result.dir}\n`);
+      for (const h of missHints(result.diffs, config.builtins.claudeCode.enabled, Object.keys(config.servers)))
+        process.stderr.write(`[${CLI_NAME}] ${h}\n`);
       const j = result.summary.judge;
       if (judge && j.failed) {
         process.stderr.write(

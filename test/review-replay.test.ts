@@ -80,6 +80,25 @@ describe("fuzzy matching (final review)", () => {
   });
 });
 
+describe("--param (hands-on test)", () => {
+  it("refuses a value that looks like JSON but does not parse, before any API call", async () => {
+    const tmp2 = tempDir();
+    try {
+      const r = await run(
+        process.execPath,
+        [CLI, "--dir", join(tmp2.dir, ".tw"), "replay", "--all", "--param", "output_config={bad"],
+        {
+          env: { ...process.env, ANTHROPIC_API_KEY: "sk-test" },
+        },
+      );
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(/output_config: not valid JSON/);
+    } finally {
+      tmp2.cleanup();
+    }
+  });
+});
+
 describe("fatal errors (final review)", () => {
   it("stops the batch only on auth errors and on errors about the model", async () => {
     const { fatalReason } = await import("../src/run.js");
@@ -415,6 +434,28 @@ describe("replay command exit codes (14, 15)", () => {
       expect(r.stderr).toContain("tw_unrep");
       const plain = await run(process.execPath, [CLI, "--dir", dir, "replay", "--all"], { env, cwd: tmp.dir });
       expect(plain.status).toBe(0);
+    } finally {
+      await api.close();
+    }
+  });
+
+  it("tells a first-time user how to answer the Claude Code and MCP calls that stopped a replay", async () => {
+    let n = 0;
+    const api = await fakeApi(() => ({
+      content: [
+        n++ % 2 === 0 ? toolUse("Grep", { pattern: "zzz-not-recorded" }) : toolUse("mcp__docs__search", { q: "nope" }),
+      ] as Anthropic.ContentBlock[],
+    }));
+    try {
+      const dir = join(tmp.dir, ".tw");
+      new TraceStore(dir).save(baseline("tw_hint"));
+      const env = { ...process.env, TRACEWARP_ANTHROPIC_API_KEY: "test", TRACEWARP_UPSTREAM: api.url };
+      const r = await run(process.execPath, [CLI, "--dir", dir, "replay", "--all", "--repeat", "2", "-j", "1"], {
+        env,
+        cwd: tmp.dir,
+      });
+      expect(r.stderr).toMatch(/tip: Grep had no recorded answer\. Add --claude-code-tools/);
+      expect(r.stderr).toMatch(/tip: tools from MCP server docs had no recorded answer/);
     } finally {
       await api.close();
     }

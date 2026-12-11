@@ -195,6 +195,35 @@ describe("batch summary", () => {
   });
 });
 
+describe("why a replay failed (hands-on test)", () => {
+  it("names the API error, not a missing tool call", () => {
+    const base = recordedTrace({ task: "t", turns: [[toolUse("search", { q: "x" })], [text("ok")]], tools: () => "r" });
+    const failed = recordedTrace({ task: "t", turns: [[text("")]], tools: () => "", id: "tw_err" });
+    const err = {
+      ...failed,
+      status: "error" as const,
+      replay: { baselineId: base.id, changes: {}, warnings: [], error: "404 model: claude-hiaku-5-5" },
+    };
+    const d = diffTraces(base, err);
+    expect(d.verdict).toBe("error");
+    expect(describeDivergence(d)).toBe("replay failed: 404 model: claude-hiaku-5-5");
+  });
+
+  it("names the tool call nothing could answer", () => {
+    const base = recordedTrace({ task: "t", turns: [[toolUse("search", { q: "x" })], [text("ok")]], tools: () => "r" });
+    const cand = recordedTrace({
+      task: "t",
+      turns: [[toolUse("search", { q: "y" })], [text("ok")]],
+      tools: () => "r",
+      id: "tw_u",
+    });
+    const step = cand.steps[0];
+    if (step) step.replay = { tier: "unreplayable" } as never;
+    const d = diffTraces(base, { ...cand, status: "unreplayable" as const });
+    expect(describeDivergence(d)).toBe("step 1: nothing could answer search, so the replay stopped");
+  });
+});
+
 describe("--fail-on-change", () => {
   it("fails a trace whose replays were changed or unreplayable, not only one or the other", () => {
     const base = recordedTrace({ task: "t", turns: [[text("The answer is 42.")]], tools: () => "", id: "tw_a" });
